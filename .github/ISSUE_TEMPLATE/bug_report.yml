@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug in orchestrator-agent (TUI, provider adapter, orchestration, or CLI)
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `orch doctor`
+      description: Please paste the output of `orch doctor` (no credentials are ever included).
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `orch`
+        2. Select Planner = ... and Implementer = ...
+        3. Enter prompt ...
+    validations:
+      required: true

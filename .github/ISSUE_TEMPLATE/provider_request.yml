@@ -1,0 +1,19 @@
+name: New Provider Adapter Request
+description: Request support for an additional AI coding CLI or local runner
+title: '[Provider]: '
+labels: ['provider', 'enhancement']
+body:
+  - type: input
+    id: provider
+    attributes:
+      label: CLI / Provider Name
+      placeholder: e.g. Gemini CLI, OpenCode, Aider, Ollama
+    validations:
+      required: true
+  - type: textarea
+    id: flags
+    attributes:
+      label: Headless / Streaming CLI Capabilities
+      description: Does it support non-interactive JSON/NDJSON streaming, model flags, effort flags, read-only mode, and session resume?
+    validations:
+      required: true
