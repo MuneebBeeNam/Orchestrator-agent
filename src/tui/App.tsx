@@ -1,24 +1,26 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import type { OrchestrationEngine, OrchestrationSnapshot } from '../orchestrator/engine.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { saveConfig } from '../storage/config.js';
 import { listPlanFiles, listWorkspaceSessions } from '../storage/sessions.js';
 import type {
-  EffortLevel,
+  EffortSetting,
   ExecutionMode,
   ModelDescriptor,
+  ProviderId,
   ProviderStatus,
   SlotConfig,
 } from '../types.js';
 import { SLASH_COMMANDS, parseSlashCommand } from './commands.js';
 import { ApprovalGate } from './components/ApprovalGate.js';
-import { Feed } from './components/Feed.js';
+import { ActiveStreamCard, StaticFeed, WelcomeHint } from './components/Feed.js';
 import { Header } from './components/Header.js';
 import { ModelPicker } from './components/ModelPicker.js';
 import { PromptInput } from './components/PromptInput.js';
 import { RateLimitBanner } from './components/RateLimitBanner.js';
 import { StatusModal } from './components/StatusModal.js';
+import { useTerminalSize } from './hooks/useTerminalSize.js';
 
 type ActiveOverlay = 'none' | 'models' | 'status';
 
@@ -31,7 +33,7 @@ export interface AppProps {
   onOpenExternalEditor?: (filePath: string) => Promise<void>;
 }
 
-const VALID_EFFORTS: EffortLevel[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const VALID_EFFORTS: EffortSetting[] = ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max'];
 const VALID_MODES: ExecutionMode[] = ['gated', 'auto', 'plan-only', 'direct'];
 
 export function App({
@@ -43,14 +45,82 @@ export function App({
   onOpenExternalEditor,
 }: AppProps): React.ReactElement {
   const { exit } = useApp();
+  const { columns: terminalColumns, rows: terminalRows } = useTerminalSize();
   const [snapshot, setSnapshot] = useState<OrchestrationSnapshot>(() => engine.getSnapshot());
   const [statuses, setStatuses] = useState<ProviderStatus[]>(initialStatuses);
   const [models, setModels] = useState<ModelDescriptor[]>(initialModels);
   const [overlay, setOverlay] = useState<ActiveOverlay>('none');
   const [pickerRole, setPickerRole] = useState<'planner' | 'implementer'>('planner');
   const [refreshing, setRefreshing] = useState(false);
+  const lastTurnsRef = useRef<Record<ProviderId, number>>({
+    claude: snapshot.telemetry.claude.turns,
+    codex: snapshot.telemetry.codex.turns,
+    antigravity: snapshot.telemetry.antigravity.turns,
+  });
+  const isRunningRef = useRef(snapshot.isRunning);
+  isRunningRef.current = snapshot.isRunning;
 
   useEffect(() => engine.subscribe(setSnapshot), [engine]);
+
+  useEffect(() => {
+    if (snapshot.isRunning) return;
+    let active = true;
+    const providersToRefresh: ProviderId[] = [];
+    const nowMs = Date.now();
+
+    for (const id of ['claude', 'codex', 'antigravity'] as ProviderId[]) {
+      const tel = snapshot.telemetry[id];
+      if (tel.turns > lastTurnsRef.current[id]) {
+        lastTurnsRef.current[id] = tel.turns;
+        const quotaMs = tel.quota ? Date.parse(tel.quota.fetchedAt) : Number.NaN;
+        const hasFreshLiveQuota = !Number.isNaN(quotaMs) && nowMs - quotaMs < 10_000;
+        if (!hasFreshLiveQuota) {
+          providersToRefresh.push(id);
+        }
+      }
+    }
+
+    if (providersToRefresh.length === 0) return;
+
+    for (const id of providersToRefresh) {
+      void registry
+        .getAdapter(id)
+        .getUsage()
+        .then((quota) => {
+          if (!active || !quota) return;
+          setStatuses((prev) => prev.map((st) => (st.id === id ? { ...st, quota } : st)));
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [registry, snapshot.isRunning, snapshot.telemetry]);
+
+  useEffect(() => {
+    let active = true;
+    const timer = setInterval(() => {
+      if (isRunningRef.current) return;
+      void registry
+        .getAllUsage()
+        .then((usageMap) => {
+          if (!active) return;
+          setStatuses((prev) =>
+            prev.map((st) => {
+              const nextQuota = usageMap[st.id];
+              return nextQuota ? { ...st, quota: nextQuota } : st;
+            }),
+          );
+        })
+        .catch(() => undefined);
+    }, 5 * 60_000);
+    timer.unref?.();
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [registry]);
 
   useInput((input, key) => {
     if (key.ctrl && input === 'c') {
@@ -71,10 +141,11 @@ export function App({
       ]);
       setStatuses(nextStatuses);
       setModels(nextModels);
+      engine.setModels(nextModels);
     } finally {
       setRefreshing(false);
     }
-  }, [registry, snapshot.config.customModels]);
+  }, [engine, registry, snapshot.config.customModels]);
 
   const persistCurrentConfig = useCallback(
     async (nextConfig = engine.getSnapshot().config) => {
@@ -113,6 +184,18 @@ export function App({
             setOverlay('models');
             return;
           }
+
+          if (arg0 === 'auto' && !arg1) {
+            engine.setSlot('planner', { ...snapshot.config.planner, effort: 'auto' });
+            engine.setSlot('implementer', { ...snapshot.config.implementer, effort: 'auto' });
+            engine.pushSystemMessage(
+              'Effort Set to Auto',
+              'Both Planner and Implementer will auto-select effort per task.',
+            );
+            await persistCurrentConfig();
+            return;
+          }
+
           let target: 'planner' | 'implementer' = 'planner';
           let levelCandidate = arg0;
           if (arg0 === 'planner' || arg0 === 'plan') {
@@ -123,17 +206,72 @@ export function App({
             levelCandidate = arg1 ?? '';
           }
 
-          if (!VALID_EFFORTS.includes(levelCandidate as EffortLevel)) {
+          if (!VALID_EFFORTS.includes(levelCandidate as EffortSetting)) {
             engine.pushSystemMessage(
               'Invalid Effort',
-              `Valid effort levels: ${VALID_EFFORTS.join(', ')}. Example: /effort planner xhigh`,
+              `Valid effort levels: ${VALID_EFFORTS.join(', ')}. Example: /effort auto or /effort planner xhigh`,
             );
             return;
           }
 
           const currentSlot =
             target === 'planner' ? snapshot.config.planner : snapshot.config.implementer;
-          handleApplySlot(target, { ...currentSlot, effort: levelCandidate as EffortLevel });
+          handleApplySlot(target, { ...currentSlot, effort: levelCandidate as EffortSetting });
+          return;
+        }
+
+        case '/compact': {
+          const fast = parsed.args.some((a) => a === '--fast' || a === '--local');
+          const focus = parsed.args
+            .filter((a) => a !== '--fast' && a !== '--local')
+            .join(' ')
+            .trim();
+          await engine.compactSession({ focus: focus || undefined, fast });
+          return;
+        }
+
+        case '/plan': {
+          if (!parsed.rawArgs) {
+            engine.pushSystemMessage('Usage', 'Provide a task: /plan <task to plan & implement>');
+            return;
+          }
+          await engine.startTask(parsed.rawArgs, { forceRoute: 'orchestrate' });
+          return;
+        }
+
+        case '/direct':
+        case '/do': {
+          if (!parsed.rawArgs) {
+            engine.pushSystemMessage('Usage', 'Provide a task: /direct <single-turn task>');
+            return;
+          }
+          await engine.startTask(parsed.rawArgs, { forceRoute: 'direct' });
+          return;
+        }
+
+        case '/ask': {
+          if (!parsed.rawArgs) {
+            engine.pushSystemMessage('Usage', 'Provide a question: /ask <read-only question>');
+            return;
+          }
+          await engine.startTask(parsed.rawArgs, { forceRoute: 'answer' });
+          return;
+        }
+
+        case '/smart': {
+          const arg = parsed.args[0]?.toLowerCase();
+          const nextVal =
+            arg === 'on' || arg === 'true'
+              ? true
+              : arg === 'off' || arg === 'false'
+                ? false
+                : !snapshot.config.smartRouting;
+          engine.updateConfig({ smartRouting: nextVal });
+          engine.pushSystemMessage(
+            'Smart Task Routing',
+            `Smart routing is now ${nextVal ? 'ON (simple questions & git/CLI tasks skip planning)' : 'OFF (always plan in gated/auto modes)'}.`,
+          );
+          await persistCurrentConfig();
           return;
         }
 
@@ -158,6 +296,41 @@ export function App({
           }
           engine.updateConfig({ mode: nextMode as ExecutionMode });
           engine.pushSystemMessage('Mode Updated', `Execution mode set to: ${nextMode}`);
+          await persistCurrentConfig();
+          return;
+        }
+
+        case '/permissions':
+        case '/perms': {
+          const arg = parsed.args[0]?.toLowerCase();
+          if (!arg) {
+            const nextPolicy =
+              snapshot.config.implementerPermissionPolicy === 'auto' ? 'edits-only' : 'auto';
+            engine.updateConfig({ implementerPermissionPolicy: nextPolicy });
+            engine.pushSystemMessage(
+              'Implementer Permissions',
+              `Implementer permission policy is now "${nextPolicy}" (${
+                nextPolicy === 'auto'
+                  ? 'auto-approves edits & shell/git commands after approval'
+                  : 'edits only; blocks non-sandboxed shell commands in headless mode'
+              }).`,
+            );
+            await persistCurrentConfig();
+            return;
+          }
+          if (arg !== 'auto' && arg !== 'edits-only' && arg !== 'accept-edits') {
+            engine.pushSystemMessage(
+              'Invalid Permission Policy',
+              'Valid values: auto, edits-only. Example: /permissions auto',
+            );
+            return;
+          }
+          const normalized = arg === 'accept-edits' ? 'edits-only' : arg;
+          engine.updateConfig({ implementerPermissionPolicy: normalized });
+          engine.pushSystemMessage(
+            'Implementer Permissions',
+            `Implementer permission policy set to "${normalized}".`,
+          );
           await persistCurrentConfig();
           return;
         }
@@ -193,7 +366,8 @@ export function App({
               ? ['No saved workspace sessions yet.']
               : sessions.slice(0, 8).map((s) => {
                   const providers = Object.keys(s.providerSessions).join(', ') || 'none';
-                  return `• ${s.id} (${s.runs.length} runs, linked: ${providers}, updated ${s.updatedAt.slice(0, 19)})`;
+                  const compacted = s.compactedCount ? `, compacted ×${s.compactedCount}` : '';
+                  return `• ${s.id} (${s.runs.length} runs, linked: ${providers}${compacted}, updated ${s.updatedAt.slice(0, 19)})`;
                 });
           engine.pushSystemMessage('Workspace Sessions (.orchestrator/sessions)', lines.join('\n'));
           return;
@@ -214,7 +388,7 @@ export function App({
           return;
 
         case '/help': {
-          const helpText = SLASH_COMMANDS.map((c) => `${c.usage.padEnd(40)} ${c.description}`).join(
+          const helpText = SLASH_COMMANDS.map((c) => `${c.usage.padEnd(44)} ${c.description}`).join(
             '\n',
           );
           engine.pushSystemMessage('Slash Commands & Controls', helpText);
@@ -247,6 +421,10 @@ export function App({
     [engine, handleSlashCommand],
   );
 
+  const handleAbort = useCallback(() => {
+    engine.abort();
+  }, [engine]);
+
   const handleEditExternal = useCallback(async () => {
     const plan = snapshot.activePlan;
     if (!plan) return;
@@ -261,26 +439,36 @@ export function App({
     await engine.reloadPlanFromDisk();
   }, [engine, onOpenExternalEditor, snapshot.activePlan]);
 
+  const completedEntries = useMemo(
+    () => snapshot.feed.filter((entry) => !entry.streaming),
+    [snapshot.feed],
+  );
+  const streamingEntry = useMemo(
+    () => snapshot.feed.find((entry) => entry.streaming) ?? null,
+    [snapshot.feed],
+  );
+
   const inputDisabled =
     overlay !== 'none' ||
     snapshot.phase === 'awaiting_approval' ||
     snapshot.phase === 'rate_limited';
 
-  return (
-    <Box flexDirection="column" padding={0}>
-      <Header
-        cwd={cwd}
-        sessionId={snapshot.session.id}
-        statuses={statuses}
-        telemetry={snapshot.telemetry}
-        planner={snapshot.config.planner}
-        implementer={snapshot.config.implementer}
-        mode={snapshot.config.mode}
-        reviewPass={snapshot.config.reviewPass}
-        sameProviderWarning={snapshot.sameProviderWarning}
-      />
+  // Keep the live dynamic Ink region strictly shorter than terminalRows so Ink
+  // never falls back to ansiEscapes.clearTerminal on keystrokes or streaming ticks.
+  const compactHeader = terminalRows < 22;
+  const hideHeaderForOverlay = overlay !== 'none' && terminalRows < 25;
+  const stackedProviders = terminalColumns < 112;
+  const headerRows = hideHeaderForOverlay ? 0 : compactHeader ? 2 : stackedProviders ? 7 : 6;
+  const activeStreamMaxLines = Math.max(4, terminalRows - headerRows - 10);
+  const maxSuggestions = Math.max(2, Math.min(5, terminalRows - headerRows - 8));
 
-      <Feed entries={snapshot.feed} />
+  return (
+    <Box flexDirection="column" width="100%" padding={0}>
+      <StaticFeed entries={completedEntries} epoch={snapshot.feedEpoch} />
+
+      {completedEntries.length === 0 && !streamingEntry && overlay === 'none' && <WelcomeHint />}
+
+      <ActiveStreamCard entry={streamingEntry} maxLines={activeStreamMaxLines} />
 
       {overlay === 'models' && (
         <ModelPicker
@@ -289,6 +477,7 @@ export function App({
           planner={snapshot.config.planner}
           implementer={snapshot.config.implementer}
           initialRole={pickerRole}
+          terminalRows={terminalRows}
           onApply={handleApplySlot}
           onClose={() => setOverlay('none')}
         />
@@ -334,18 +523,40 @@ export function App({
         />
       )}
 
+      {!hideHeaderForOverlay && (
+        <Header
+          cwd={cwd}
+          sessionId={snapshot.session.id}
+          statuses={statuses}
+          telemetry={snapshot.telemetry}
+          planner={snapshot.config.planner}
+          implementer={snapshot.config.implementer}
+          mode={snapshot.config.mode}
+          smartRouting={snapshot.config.smartRouting}
+          reviewPass={snapshot.config.reviewPass}
+          sameProviderWarning={snapshot.sameProviderWarning}
+          activeRole={snapshot.activeRole}
+          activeResolvedEffort={snapshot.activeResolvedEffort}
+          columns={terminalColumns}
+          compact={compactHeader}
+        />
+      )}
+
       <PromptInput
         disabled={inputDisabled}
         isRunning={snapshot.isRunning}
+        maxSuggestions={maxSuggestions}
         onSubmit={handleSubmit}
-        onAbort={() => engine.abort()}
+        onAbort={handleAbort}
       />
 
-      <Box marginTop={0} paddingX={1} justifyContent="space-between">
+      <Box marginTop={0} paddingX={1} justifyContent="space-between" width="100%">
         <Text dimColor>
-          Phase: {snapshot.phase} · Ctrl+C: {snapshot.isRunning ? 'abort' : 'quit'}
+          {snapshot.isRunning
+            ? `Running (${snapshot.activeRole ?? 'agent'}) · Esc/Ctrl+C to abort`
+            : `←/→ move cursor · Tab complete · /models · /help · Ctrl+C quit`}
         </Text>
-        <Text dimColor>All provider limits stay isolated via official CLIs</Text>
+        <Text dimColor>Separate 5h limits via official CLIs</Text>
       </Box>
     </Box>
   );

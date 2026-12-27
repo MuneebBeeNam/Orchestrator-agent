@@ -239,3 +239,55 @@ export function upsertRunRecord(
     runs,
   };
 }
+
+export async function saveCompactionArtifact(
+  cwd: string,
+  sessionId: string,
+  summary: string,
+): Promise<string> {
+  const sessionsDir = getSessionsDir(cwd);
+  await fs.mkdir(sessionsDir, { recursive: true });
+  const filePath = path.join(sessionsDir, `${sessionId}.compact.md`);
+  const content = [
+    '---',
+    `sessionId: ${JSON.stringify(sessionId)}`,
+    `compactedAt: ${JSON.stringify(new Date().toISOString())}`,
+    '---',
+    '',
+    summary.trim(),
+    '',
+  ].join('\n');
+  await fs.writeFile(filePath, content, 'utf8');
+  return filePath;
+}
+
+export function applySessionCompaction(
+  session: WorkspaceSession,
+  summary: string,
+): WorkspaceSession {
+  const now = new Date().toISOString();
+  return {
+    ...session,
+    updatedAt: now,
+    providerSessions: {},
+    compactedContext: summary.trim(),
+    compactedAt: now,
+    compactedCount: (session.compactedCount ?? 0) + 1,
+    compactedDeliveredTo: [],
+  };
+}
+
+export function markCompactionDelivered(
+  session: WorkspaceSession,
+  provider: ProviderId,
+): WorkspaceSession {
+  const delivered = session.compactedDeliveredTo ?? [];
+  if (delivered.includes(provider)) {
+    return session;
+  }
+  return {
+    ...session,
+    updatedAt: new Date().toISOString(),
+    compactedDeliveredTo: [...delivered, provider],
+  };
+}

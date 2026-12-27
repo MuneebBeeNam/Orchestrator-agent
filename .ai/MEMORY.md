@@ -24,15 +24,25 @@
 - **Decision**: Separate CLI flag construction and NDJSON line parsing into pure functions on every `ProviderAdapter`.
 - **Why**: Enables fast, deterministic Vitest coverage in CI (Ubuntu/macOS/Windows) where real logged-in Pro subscriptions are not present.
 
-### ADR-004: Hybrid Model Discovery
+### ADR-004: Hybrid Model Discovery & Official Zero-Token Quota Telemetry
 
-- **Decision**: Dynamically discover models where the official CLI supports it (`agy models`) and merge with a curated built-in catalog + user-editable custom models in `~/.orchestrator-agent/config.json`.
-- **Why**: `agy` exposes `agy models` and `agy usage`; `claude` and `codex` do not currently provide machine-readable model-listing subcommands.
+- **Decision**: Dynamically discover models where the official CLI supports it (`agy models`, `codex debug models`) and merge with a curated built-in catalog + user-editable custom models in `~/.orchestrator-agent/config.json`; query live 5-hour and weekly quota telemetry via official zero-token CLI subcommands (`agy usage --json`, `codex app-server --stdio` `account/rateLimits/read`, and `claude -p --output-format json --permission-mode plan` `/usage` + stream `rate_limit_event`) without touching provider credential files.
+- **Why**: Keeps model catalogs accurate per subscription while surfacing remaining 5h headroom and reset timers directly in the TUI header and `/usage` without consuming API tokens.
 
 ### ADR-005: Ink TUI Decoupled from Engine
 
 - **Decision**: Keep all orchestration state transitions inside `src/orchestrator/engine.ts` as an EventEmitter state machine consumed by both `src/tui/` (Ink) and `src/cli.ts` (`orch run`).
 - **Why**: Guarantees identical behavior between interactive TUI sessions and scriptable headless runs, and makes the full orchestration lifecycle testable without a TTY.
+
+### ADR-006: Flicker-Free Ink `<Static>` + Viewport Budgeting
+
+- **Decision**: Render completed feed entries once via Ink `<Static key={feedEpoch}>`, keep only the compact header + active streaming card + active overlay + prompt input inside the live dynamic tree, window `ModelPicker` to `terminalRows`, and coalesce high-frequency streaming deltas (~45ms).
+- **Why**: In Ink 5 (`ink.js`), whenever dynamic `outputHeight >= stdout.rows`, Ink abandons in-place `log-update` diffing and writes `ansiEscapes.clearTerminal` on every single React update—causing full-screen flicker on every typed character. Keeping the dynamic tree strictly shorter than `stdout.rows` eliminates keystroke flicker and preserves native terminal scrollback.
+
+### ADR-007: Zero-Token Smart Routing, Auto Effort & Multi-Provider `/compact`
+
+- **Decision**: Use a pure, deterministic classifier (`src/orchestrator/router.ts`) to route simple read-only questions (`answer`) and simple operational/git tasks (`direct`) in 1 turn while routing multi-step coding work (`orchestrate`) through Plan -> Approve -> Implement, and resolve `effort: 'auto'` to a concrete `EffortLevel` clamped to each model's `supportedEfforts` before calling provider adapters. `/compact` synthesizes a handoff summary (or deterministic local fallback with `--fast`), clears linked native `providerSessions` (`--resume` IDs) to free context windows, and injects the compact summary once per fresh provider turn.
+- **Why**: Prevents burning 2× quota on trivial questions/git pushes, adapts reasoning effort automatically while preserving manual overrides, and keeps provider adapters strictly concrete (ADR-003).
 
 ---
 
@@ -42,11 +52,16 @@
 | :------- | :------------- | :-------------------------------------------------------------------- | :----------------------------------------------- | :----------------------- | :------------------------------------ | :--------------------------------- |
 | `claude` | `2.1.357`      | `-p --output-format stream-json --verbose --include-partial-messages` | `--effort <low\|medium\|high\|xhigh\|max>`       | `--permission-mode plan` | `--permission-mode acceptEdits`       | `--resume <sessionId>`             |
 | `codex`  | `0.180.0`      | `exec --json -C <cwd> -o <outFile> -`                                 | `--effort <low\|medium\|high\|xhigh>`            | `-s read-only`           | `-s workspace-write --approve-for-me` | `exec resume <sessionId> --json -` |
-| `agy`    | `1.6.3`        | `-p --output-format stream-json`                                      | `--effort <none\|low\|medium\|high\|xhigh\|max>` | `--mode plan`            | `--mode accept-edits`                 | `--resume <conversationId>`        |
+| `agy`    | `1.6.3`        | `--input-format stream-json --output-format stream-json -p=`          | `--effort <none\|low\|medium\|high\|xhigh\|max>` | `--mode plan`            | `--mode accept-edits`                 | `--resume <conversationId>`        |
 
 ### Known Platform Quirks
 
 - **Windows `codex`**: Installed as `codex.cmd` / `codex.ps1`; `cross-spawn` resolves `.cmd` automatically without invoking an unsafe shell string.
 - **Codex stderr warnings**: Codex may print non-fatal `WARNING:` lines to `stderr` (e.g., arg0 temp dir notices); never treat `stderr` warnings as fatal if exit code is `0` and JSONL events succeeded.
 - **Claude `--output-format stream-json` with `-p`**: Requires `--verbose` alongside `--output-format stream-json` in Claude Code CLI.
-- **Antigravity `agy models` & `agy usage` TSV output**: Both subcommands emit tab-separated (`\t`) columns (e.g., `gemini-4-neon-high\tGemini Neon (High)` and `Gemini Models\tWeekly Limit Remaining\t96%\t...`). Always split on `\t+` first before space heuristics, and avoid matching substring `mini` against `gemini` when classifying model tiers.
+- **Antigravity `agy` `-p` flag & stream-json wire format**: In `agy` v1.6.3, `-p` / `--print` expects a string argument—passing `-p --output-format stream-json` causes `-p` to consume `"--output-format"` as the prompt! Always pass `--input-format stream-json --output-format stream-json ... -p=` and send `{"event":"user","message":{"role":"user","content":"..."}}` on `stdin`. Output NDJSON lines use `"event": "init" | "step_update" | "result"`.
+- **Antigravity effort-suffixed model IDs & headless permissions**: Most `agy` models encode effort in their ID (`gemini-4-hydrogen-high`, `claude-opus-5-5-medium`); passing a conflicting `--effort` flag makes `agy` error with `conflicts with --effort=...`. Always omit `--effort` when the model ID ends in `-(none|low|medium|high|xhigh|max)`. In non-interactive `-p=` mode, `--mode accept-edits` auto-denies non-sandboxed shell/git commands (including `git add` on Windows due to `.git/index.lock`) and returns a non-`SUCCESS` `result.status` (e.g. `CANCELLED`); Implementer runs under `auto` permission policy therefore use `--mode auto --dangerously-skip-permissions` while Planner/Reviewer strictly stay `--mode plan`.
+- **Codex live model catalog**: `codex debug models` outputs the user's live model catalog as JSON (filter `visibility === 'list'` sorted by `priority`, skipping any leading `WARNING:` lines).
+- **Antigravity `agy models` & `agy usage` output**: `agy models` emits TSV columns; `agy usage --json` emits structured quota buckets under `command.data.groups[].buckets[]` (`window: '5h' | 'weekly'`, `remaining_fraction`, `reset_time`), while `agy usage` text uses `"Five Hour Limit Remaining"` phrasing. Always prefer `--json` and split TSV on `\t+` first before space heuristics, and avoid matching substring `mini` against `gemini` when classifying model tiers.
+- **Codex live 5-hour quota (`codex app-server --stdio`)**: `codex app-server --stdio` supports line-delimited JSON-RPC (`initialize` -> `initialized` notification -> `account/rateLimits/read`) returning `rateLimits.primary` (`windowDurationMins: 300`, `usedPercent`, `resetsAt` epoch seconds) and `secondary` (`10080` weekly). Always kill the app-server process tree immediately after reading response `id: 2`.
+- **Claude live 5-hour quota (`/usage` & `rate_limit_event`)**: Piping `/usage\n` into `claude -p --output-format json --no-session-persistence --permission-mode plan` executes Claude Code's local quota command (`num_turns: 0`, zero tokens) and returns `Current session: X% used · ... of 5h · resets ...`. Do not pass `--bare` or `--disable-slash-commands`. During streaming turns, `claude` also emits `"type": "rate_limit_event"` with `rate_limit_info.unifiedWindows.five_hour` (`utilization`, `resetsAt`).

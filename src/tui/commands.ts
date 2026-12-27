@@ -12,8 +12,33 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     name: '/effort',
-    usage: '/effort [planner|impl] <none|low|medium|high|xhigh|max>',
-    description: 'Change reasoning effort for Planner or Implementer',
+    usage: '/effort [planner|impl] <auto|none|low|medium|high|xhigh|max>',
+    description: 'Set auto or manual reasoning effort for Planner or Implementer',
+  },
+  {
+    name: '/compact',
+    usage: '/compact [--fast] [focus]',
+    description: 'Summarize session context and reset provider sessions to save tokens',
+  },
+  {
+    name: '/plan',
+    usage: '/plan <task>',
+    description: 'Force full Planner -> Approval -> Implementer orchestration for this task',
+  },
+  {
+    name: '/direct',
+    usage: '/direct <task>',
+    description: 'Run a single-turn direct Implementer execution without planning',
+  },
+  {
+    name: '/ask',
+    usage: '/ask <question>',
+    description: 'Ask a read-only question directly without planning or editing files',
+  },
+  {
+    name: '/smart',
+    usage: '/smart [on|off]',
+    description: 'Toggle smart routing (skip planning for simple questions & git/CLI ops)',
   },
   {
     name: '/swap',
@@ -26,6 +51,11 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     description: 'Switch orchestration gating mode',
   },
   {
+    name: '/permissions',
+    usage: '/permissions [auto|edits-only]',
+    description: 'Set Implementer tool permission policy (auto allows shell/git commands)',
+  },
+  {
     name: '/review',
     usage: '/review [on|off]',
     description: 'Toggle post-implementation Planner diff verification pass',
@@ -33,7 +63,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     name: '/usage',
     usage: '/usage',
-    description: 'Show provider quota (agy usage) and per-provider session telemetry',
+    description: 'Show live 5h/weekly quotas across Claude, Codex, and Antigravity',
   },
   {
     name: '/connect',
@@ -70,15 +100,19 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 export interface ParsedSlashCommand {
   command: string;
   args: string[];
+  rawArgs: string;
 }
 
 export function parseSlashCommand(input: string): ParsedSlashCommand | null {
   const trimmed = input.trim();
   if (!trimmed.startsWith('/')) return null;
-  const parts = trimmed.split(/\s+/);
-  const command = (parts[0] ?? '').toLowerCase();
+  const firstSpace = trimmed.search(/\s/);
+  const command = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
+  const rawArgs = firstSpace === -1 ? '' : trimmed.slice(firstSpace + 1).trim();
+  const args = rawArgs.length > 0 ? rawArgs.split(/\s+/) : [];
   return {
     command,
-    args: parts.slice(1),
+    args,
+    rawArgs,
   };
 }

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { CodexAdapter } from '../../src/providers/codex.js';
+import {
+  CodexAdapter,
+  parseCodexModelsJson,
+  parseCodexRateLimitsResult,
+} from '../../src/providers/codex.js';
 import { createInitialParserState } from '../../src/providers/types.js';
 
 describe('CodexAdapter', () => {
@@ -38,6 +42,31 @@ describe('CodexAdapter', () => {
 
     expect(built.args.slice(0, 4)).toEqual(['exec', 'resume', 'thread-999', '--json']);
     expect(built.args[built.args.length - 1]).toBe('-');
+  });
+
+  it('uses auto headless bypass for auto policy and workspace-write for edits-only', () => {
+    const autoCmd = adapter.buildCommand({
+      role: 'implementer',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      prompt: 'Commit and push',
+      cwd: '/repo',
+      permissionPolicy: 'auto',
+    });
+    expect(autoCmd.args).toContain('--dangerously-bypass-approvals-and-sandbox');
+
+    const editsOnlyCmd = adapter.buildCommand({
+      role: 'implementer',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      prompt: 'Edit file',
+      cwd: '/repo',
+      permissionPolicy: 'edits-only',
+    });
+    expect(editsOnlyCmd.args).toEqual(
+      expect.arrayContaining(['-s', 'workspace-write', '--approve-for-me']),
+    );
+    expect(editsOnlyCmd.args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
   });
 
   it('parses Codex JSONL stream events cleanly', () => {
@@ -95,5 +124,92 @@ describe('CodexAdapter', () => {
     expect(state.rateLimited).toBe(true);
     expect(state.retryAfterText).toBe('45 minutes');
     expect(events[0]).toMatchObject({ type: 'rate_limited', provider: 'codex' });
+  });
+
+  it('parses live Codex models from `codex debug models` JSON output', () => {
+    const stdout = [
+      'WARNING: failed to clean up stale arg0 temp dirs',
+      JSON.stringify({
+        models: [
+          {
+            slug: 'gpt-6.2-sol',
+            display_name: 'GPT-6.2-Sol',
+            description: 'Fast coding model',
+            visibility: 'list',
+            priority: 3,
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: [
+              { effort: 'low' },
+              { effort: 'medium' },
+              { effort: 'high' },
+            ],
+          },
+          {
+            slug: 'gpt-6.3-astra',
+            display_name: 'GPT-6.3-Astra',
+            description: 'Flagship Codex model',
+            visibility: 'list',
+            priority: 1,
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: [
+              { effort: 'low' },
+              { effort: 'medium' },
+              { effort: 'high' },
+              { effort: 'xhigh' },
+              { effort: 'max' },
+              { effort: 'ultra' },
+            ],
+          },
+          {
+            slug: 'codex-auto-review',
+            display_name: 'Codex Auto Review',
+            visibility: 'hide',
+            priority: 13,
+          },
+        ],
+      }),
+    ].join('\n');
+
+    const models = parseCodexModelsJson(stdout);
+    expect(models.map((m) => m.id)).toEqual(['gpt-6.3-astra', 'gpt-6.2-sol']);
+    expect(models[0]).toMatchObject({
+      label: 'GPT-6.3-Astra',
+      tier: 'flagship',
+      source: 'discovered',
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    });
+    expect(models[1]).toMatchObject({
+      label: 'GPT-6.2-Sol',
+      tier: 'balanced',
+    });
+  });
+
+  it('parses Codex app-server account/rateLimits/read payloads', () => {
+    const quota = parseCodexRateLimitsResult({
+      rateLimits: {
+        limitId: 'codex',
+        primary: {
+          usedPercent: 18,
+          windowDurationMins: 300,
+          resetsAt: 1798410728,
+        },
+        secondary: {
+          usedPercent: 12,
+          windowDurationMins: 10080,
+          resetsAt: 1798997528,
+        },
+      },
+    });
+
+    expect(quota).toMatchObject({
+      provider: 'codex',
+      fiveHourUsedPercent: 18,
+      fiveHourRemainingPercent: 82,
+      fiveHourResetsAt: new Date(1798410728 * 1000).toISOString(),
+      weeklyRemainingPercent: 88,
+      weeklyResetsAt: new Date(1798997528 * 1000).toISOString(),
+    });
+    expect(parseCodexRateLimitsResult({})).toBeNull();
+    expect(parseCodexRateLimitsResult(null)).toBeNull();
   });
 });

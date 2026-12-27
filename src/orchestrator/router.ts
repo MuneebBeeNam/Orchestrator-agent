@@ -1,0 +1,313 @@
+import type {
+  AgentRole,
+  EffortLevel,
+  EffortSetting,
+  ExecutionMode,
+  TaskComplexity,
+  TaskRoute,
+  TaskRoutingDecision,
+} from '../types.js';
+
+const EFFORT_ORDER: EffortLevel[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+const GREETING_RE =
+  /^(hi|hello|hey|yo|sup|thanks|thank you|thx|ok|okay|good morning|good afternoon|good evening)[!.?\s]*$/i;
+
+const QUESTION_LEAD_RE =
+  /^(what|why|how|where|when|who|which|explain|describe|summarize|tell me|show me|list|compare|what's|whats|how's|hows|where's|wheres|is there|are there|does |do |did |can you explain|could you explain|walk me through)\b/i;
+
+const MUTATION_ACTION_RE =
+  /\b(implement|build|create|add|write|edit|modify|update|change|fix|refactor|rewrite|migrate|integrate|delete|remove|rename|move|install|uninstall|upgrade|bump|push|commit|stage|merge|rebase|checkout|pull|deploy|publish|ship|run|execute|format|lint|scaffold|generate|setup|set up|configure)\b/i;
+
+const GIT_OPS_RE =
+  /\b(git\s+(status|diff|log|add|commit|push|pull|fetch|branch|checkout|switch|stash|tag|remote|merge|reset|cherry-pick)|push\s+(this|it|changes|code|everything|all|to\s+github|to\s+origin|to\s+master|to\s+main|upstream)|commit\s+(and\s+push|all|changes|this|everything)|stage\s+and\s+commit|open\s+a?\s*pr|create\s+a?\s*(branch|pr|pull request))\b/i;
+
+const SIMPLE_CLI_OPS_RE =
+  /^(please\s+)?(run|check|execute)\s+(npm|pnpm|yarn|bun|npx|vitest|jest|pytest|cargo|go|tsc|eslint|prettier|tests?|build|lint|typecheck|format|check|ci|doctor|status)\b/i;
+
+const SIMPLE_TOOL_OPS_RE =
+  /^(please\s+)?(install|uninstall|add\s+package|remove\s+package|format(\s+the)?\s+code|run\s+prettier|run\s+eslint|lint\s+fix|fix\s+lint|bump\s+version|update\s+version)\b/i;
+
+const TRIVIAL_EDIT_RE =
+  /^(please\s+)?(fix\s+(a\s+|the\s+)?typo|rename\s+\S+\s+to\s+\S+|delete\s+(the\s+)?(unused\s+)?file|remove\s+unused|add\s+a?\s*comment|update\s+(the\s+)?readme\s+typo|change\s+\S+\s+to\s+\S+)\b/i;
+
+const HIGH_COMPLEXITY_RE =
+  /\b(architect|architecture|refactor|redesign|migrate|migration|integrate|integration|authentication|authorization|oauth|security|concurrency|distributed|state machine|pipeline|orchestrat|performance|optimi[sz]e|multi-?file|multi-?provider|end-to-end|database|schema|plugin|sdk|ci\/cd)\b/i;
+
+const MAX_COMPLEXITY_RE =
+  /\b(deep dive|comprehensive|full redesign|from scratch|security audit|complete rewrite|end-to-end overhaul|exhaustive|system-wide)\b/i;
+
+const DEEP_QUESTION_RE =
+  /\b(why\s+is|why\s+does|trace|debug|root\s+cause|compare\s+architecture|trade-?offs?|bottleneck|memory\s+leak|race\s+condition)\b/i;
+
+function countStructuredItems(task: string): number {
+  const lines = task.split(/\r?\n/);
+  let count = 0;
+  for (const line of lines) {
+    if (/^\s*(\d+[.)]|[-*•])\s+\S/.test(line)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Pure, zero-token classifier that decides whether a prompt should run as:
+ * - 'answer': single read-only turn (questions, explanations, greetings)
+ * - 'direct': single workspace-write turn (git ops, running scripts/tests, trivial 1-step edits)
+ * - 'orchestrate': full multi-model Plan -> Approve -> Implement workflow
+ */
+export function analyzeTask(rawTask: string): TaskRoutingDecision {
+  const task = rawTask.trim();
+  const structuredItems = countStructuredItems(task);
+  const length = task.length;
+
+  if (GREETING_RE.test(task)) {
+    return {
+      route: 'answer',
+      complexity: 'trivial',
+      reason: 'conversational greeting',
+      forced: false,
+    };
+  }
+
+  // Multi-item numbered/bulleted specifications almost always benefit from planning.
+  if (structuredItems >= 2) {
+    const isMax = structuredItems >= 4 || length > 420 || MAX_COMPLEXITY_RE.test(task);
+    return {
+      route: 'orchestrate',
+      complexity: isMax ? 'max' : 'high',
+      reason: `multi-step specification (${structuredItems} items)`,
+      forced: false,
+    };
+  }
+
+  // Check read-only questions / explanations (provided no mutation/execution verb is requested).
+  const looksLikeQuestion = QUESTION_LEAD_RE.test(task) || task.endsWith('?');
+  const hasMutationIntent = MUTATION_ACTION_RE.test(task);
+
+  if (looksLikeQuestion && !hasMutationIntent) {
+    const complexity: TaskComplexity = DEEP_QUESTION_RE.test(task)
+      ? 'medium'
+      : length < 70
+        ? 'trivial'
+        : 'low';
+    return {
+      route: 'answer',
+      complexity,
+      reason: 'read-only question',
+      forced: false,
+    };
+  }
+
+  // Simple git / GitHub / VCS operational requests (short, single-step, non-architectural).
+  if (length <= 180 && GIT_OPS_RE.test(task) && !HIGH_COMPLEXITY_RE.test(task)) {
+    return {
+      route: 'direct',
+      complexity: 'trivial',
+      reason: 'simple git/GitHub operation',
+      forced: false,
+    };
+  }
+
+  // Simple repo command executions (tests, build, lint, format, package install).
+  if (
+    length <= 140 &&
+    (SIMPLE_CLI_OPS_RE.test(task) || SIMPLE_TOOL_OPS_RE.test(task)) &&
+    !HIGH_COMPLEXITY_RE.test(task)
+  ) {
+    return {
+      route: 'direct',
+      complexity: 'trivial',
+      reason: 'simple CLI/tooling task',
+      forced: false,
+    };
+  }
+
+  // Very short, single-sentence trivial edits (typos, single renames, version bumps).
+  if (length <= 120 && TRIVIAL_EDIT_RE.test(task) && !HIGH_COMPLEXITY_RE.test(task)) {
+    return {
+      route: 'direct',
+      complexity: 'low',
+      reason: 'trivial single-step edit',
+      forced: false,
+    };
+  }
+
+  // Default: multi-model orchestration for coding, feature building, debugging, refactoring.
+  let complexity: TaskComplexity = 'medium';
+  let reason = 'coding/engineering task';
+
+  if (MAX_COMPLEXITY_RE.test(task) || length > 450) {
+    complexity = 'max';
+    reason = 'deep/comprehensive engineering task';
+  } else if (HIGH_COMPLEXITY_RE.test(task) || length > 190) {
+    complexity = 'high';
+    reason = 'multi-module/architectural task';
+  }
+
+  return {
+    route: 'orchestrate',
+    complexity,
+    reason,
+    forced: false,
+  };
+}
+
+/**
+ * Combines task analysis with user config mode, smartRouting toggle, and explicit per-prompt overrides.
+ */
+export function resolveTaskRoute(params: {
+  task: string;
+  mode: ExecutionMode;
+  smartRouting: boolean;
+  forceRoute?: TaskRoute;
+}): TaskRoutingDecision {
+  const analyzed = analyzeTask(params.task);
+
+  if (params.forceRoute) {
+    return {
+      ...analyzed,
+      route: params.forceRoute,
+      reason: `forced via /${params.forceRoute === 'orchestrate' ? 'plan' : params.forceRoute}`,
+      forced: true,
+    };
+  }
+
+  if (params.mode === 'direct') {
+    return {
+      ...analyzed,
+      route: 'direct',
+      reason: 'mode=direct',
+      forced: true,
+    };
+  }
+
+  if (params.mode === 'plan-only') {
+    return {
+      ...analyzed,
+      route: 'orchestrate',
+      reason: 'mode=plan-only',
+      forced: true,
+    };
+  }
+
+  if (!params.smartRouting) {
+    return {
+      ...analyzed,
+      route: 'orchestrate',
+      reason: 'smart routing disabled',
+      forced: false,
+    };
+  }
+
+  return analyzed;
+}
+
+export function clampEffortToSupported(
+  target: EffortLevel,
+  supportedEfforts?: EffortLevel[],
+): EffortLevel {
+  if (!supportedEfforts || supportedEfforts.length === 0) {
+    return target;
+  }
+  if (supportedEfforts.includes(target)) {
+    return target;
+  }
+
+  const targetRank = EFFORT_ORDER.indexOf(target);
+  let best = supportedEfforts[0]!;
+  let bestDist = Math.abs(EFFORT_ORDER.indexOf(best) - targetRank);
+
+  for (const candidate of supportedEfforts.slice(1)) {
+    const rank = EFFORT_ORDER.indexOf(candidate);
+    const dist = Math.abs(rank - targetRank);
+    if (dist < bestDist || (dist === bestDist && rank < EFFORT_ORDER.indexOf(best))) {
+      best = candidate;
+      bestDist = dist;
+    }
+  }
+
+  return best;
+}
+
+function selectAutoTargetEffort(
+  complexity: TaskComplexity,
+  role: AgentRole,
+  route: TaskRoute,
+): EffortLevel {
+  if (route === 'answer' || route === 'direct') {
+    switch (complexity) {
+      case 'trivial':
+      case 'low':
+        return 'low';
+      case 'medium':
+        return 'medium';
+      case 'high':
+      case 'max':
+        return 'high';
+    }
+  }
+
+  if (role === 'planner') {
+    switch (complexity) {
+      case 'trivial':
+        return 'low';
+      case 'low':
+        return 'medium';
+      case 'medium':
+        return 'high';
+      case 'high':
+        return 'xhigh';
+      case 'max':
+        return 'max';
+    }
+  }
+
+  if (role === 'reviewer') {
+    switch (complexity) {
+      case 'trivial':
+      case 'low':
+        return 'low';
+      case 'medium':
+        return 'medium';
+      case 'high':
+      case 'max':
+        return 'high';
+    }
+  }
+
+  // implementer
+  switch (complexity) {
+    case 'trivial':
+    case 'low':
+      return 'low';
+    case 'medium':
+      return 'medium';
+    case 'high':
+      return 'high';
+    case 'max':
+      return 'xhigh';
+  }
+}
+
+export function resolveEffectiveEffort(params: {
+  setting: EffortSetting;
+  complexity: TaskComplexity;
+  role: AgentRole;
+  route: TaskRoute;
+  supportedEfforts?: EffortLevel[];
+}): { effort: EffortLevel; auto: boolean } {
+  if (params.setting !== 'auto') {
+    return {
+      effort: clampEffortToSupported(params.setting, params.supportedEfforts),
+      auto: false,
+    };
+  }
+
+  const target = selectAutoTargetEffort(params.complexity, params.role, params.route);
+  return {
+    effort: clampEffortToSupported(target, params.supportedEfforts),
+    auto: true,
+  };
+}

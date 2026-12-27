@@ -1,116 +1,190 @@
 import React from 'react';
-import { Box, Text } from 'ink';
+import { Box, Static, Text } from 'ink';
 import type { FeedEntry } from '../../orchestrator/engine.js';
 import { Spinner } from './Spinner.js';
 
-interface FeedProps {
-  entries: FeedEntry[];
-}
-
-function getStyle(kind: FeedEntry['kind']): { border: string; label: string } {
+function getEntryStyle(kind: FeedEntry['kind']): {
+  accent: string;
+  icon: string;
+  dimBody?: boolean;
+} {
   switch (kind) {
     case 'user':
-      return { border: 'white', label: 'white' };
+      return { accent: 'cyan', icon: '❯' };
     case 'planner':
-      return { border: 'magenta', label: 'magenta' };
+      return { accent: 'magenta', icon: '◆' };
     case 'implementer':
-      return { border: 'green', label: 'green' };
+      return { accent: 'green', icon: '●' };
     case 'reviewer':
-      return { border: 'blue', label: 'blue' };
+      return { accent: 'blue', icon: '◎' };
     case 'gate':
-      return { border: 'yellow', label: 'yellow' };
+      return { accent: 'yellow', icon: '⚑' };
     case 'error':
-      return { border: 'red', label: 'red' };
+      return { accent: 'red', icon: '✗' };
     case 'system':
     default:
-      return { border: 'gray', label: 'gray' };
+      return { accent: 'gray', icon: '·', dimBody: true };
   }
 }
 
-function truncateLines(text: string, maxLines: number): string {
+function tailLines(text: string, maxLines: number): string {
   const lines = text.split(/\r?\n/);
   if (lines.length <= maxLines) return text;
   const hidden = lines.length - maxLines;
-  return `${lines.slice(-maxLines).join('\n')}\n… (${hidden} earlier lines clipped in view)`;
+  return `… (${hidden} earlier lines)\n${lines.slice(-maxLines).join('\n')}`;
 }
 
-export function Feed({ entries }: FeedProps): React.ReactElement {
-  if (entries.length === 0) {
+function FeedItem({
+  entry,
+  maxLines,
+}: {
+  entry: FeedEntry;
+  maxLines?: number;
+}): React.ReactElement {
+  const style = getEntryStyle(entry.kind);
+  const timeStr = entry.timestamp.slice(11, 19);
+
+  if (entry.kind === 'user') {
     return (
-      <Box flexDirection="column" paddingX={1} marginBottom={1}>
-        <Text color="white">
-          Ready to orchestrate. Enter a coding task below to have your{' '}
-          <Text bold color="magenta">
-            Planner
-          </Text>{' '}
-          design a plan and your{' '}
-          <Text bold color="green">
-            Implementer
-          </Text>{' '}
-          build it on a separate subscription.
-        </Text>
-        <Text dimColor>
-          Slash commands: /models · /effort · /swap · /mode · /review · /usage · /connect · /help
-        </Text>
+      <Box flexDirection="column" marginBottom={1} paddingX={1} width="100%">
+        <Box justifyContent="space-between" width="100%">
+          <Box>
+            <Text bold color="cyan">
+              ❯{' '}
+            </Text>
+            <Text bold color="white">
+              {entry.text}
+            </Text>
+          </Box>
+          <Box marginLeft={2} flexShrink={0}>
+            <Text dimColor>
+              {entry.subtitle ? `${entry.subtitle} · ` : ''}
+              {timeStr}
+            </Text>
+          </Box>
+        </Box>
       </Box>
     );
   }
 
-  const visible = entries.slice(-10);
+  const recentTools = entry.streaming ? entry.tools.slice(-3) : entry.tools.slice(-8);
+  const displayText = entry.text ? (maxLines ? tailLines(entry.text, maxLines) : entry.text) : '';
 
   return (
-    <Box flexDirection="column" gap={1} marginBottom={1}>
-      {visible.map((entry) => {
-        const style = getStyle(entry.kind);
-        const recentTools = entry.tools.slice(-5);
-        const displayText = entry.text ? truncateLines(entry.text, entry.streaming ? 16 : 24) : '';
+    <Box
+      flexDirection="column"
+      width="100%"
+      borderStyle="bold"
+      borderLeft
+      borderRight={false}
+      borderTop={false}
+      borderBottom={false}
+      borderLeftColor={style.accent}
+      paddingLeft={1}
+      paddingRight={1}
+      marginBottom={1}
+    >
+      <Box justifyContent="space-between" width="100%">
+        <Box gap={1}>
+          {entry.streaming ? (
+            <Spinner color={style.accent} />
+          ) : (
+            <Text color={style.accent} bold>
+              {style.icon}
+            </Text>
+          )}
+          <Text bold color={style.accent}>
+            {entry.title}
+          </Text>
+          {entry.subtitle && <Text dimColor>· {entry.subtitle}</Text>}
+        </Box>
+        <Box marginLeft={2} flexShrink={0}>
+          <Text dimColor>{timeStr}</Text>
+        </Box>
+      </Box>
 
-        return (
-          <Box
-            key={entry.id}
-            flexDirection="column"
-            borderStyle="single"
-            borderColor={style.border}
-            paddingX={1}
-          >
-            <Box justifyContent="space-between">
-              <Box gap={1}>
-                {entry.streaming && <Spinner color={style.label} />}
-                <Text bold color={style.label}>
-                  {entry.title}
-                </Text>
-                {entry.subtitle && <Text dimColor>({entry.subtitle})</Text>}
-              </Box>
-              <Text dimColor>{entry.timestamp.slice(11, 19)}</Text>
-            </Box>
+      {entry.thinking && (
+        <Box marginTop={0} paddingLeft={2}>
+          <Text dimColor italic>
+            thinking: {entry.thinking.replace(/\s+/g, ' ').slice(0, 100)}
+          </Text>
+        </Box>
+      )}
 
-            {entry.thinking && (
-              <Box marginTop={0}>
-                <Text dimColor italic>
-                  thinking: {entry.thinking.replace(/\s+/g, ' ').slice(0, 110)}
-                </Text>
-              </Box>
-            )}
+      {recentTools.length > 0 && (
+        <Box flexDirection="column" marginTop={0} paddingLeft={2}>
+          {recentTools.map((t, idx) => (
+            <Text
+              key={`${entry.id}-tool-${idx}`}
+              color={t.ok === false ? 'red' : undefined}
+              dimColor={t.ok !== false}
+            >
+              {t.ok === false ? '✗' : t.ok === true ? '✓' : '▸'} {t.tool}
+              {t.summary ? `: ${t.summary}` : ''}
+            </Text>
+          ))}
+        </Box>
+      )}
 
-            {recentTools.length > 0 && (
-              <Box flexDirection="column" marginTop={0}>
-                {recentTools.map((t, idx) => (
-                  <Text key={`${entry.id}-tool-${idx}`} dimColor>
-                    {t.ok === false ? '✗' : t.ok === true ? '✓' : '▸'} {t.tool}
-                    {t.summary ? `: ${t.summary}` : ''}
-                  </Text>
-                ))}
-              </Box>
-            )}
-
-            {displayText.length > 0 && (
-              <Box marginTop={0}>
-                <Text>{displayText}</Text>
-              </Box>
-            )}
-          </Box>
-        );
-      })}
+      {displayText.length > 0 && (
+        <Box marginTop={0} paddingLeft={2}>
+          <Text color={entry.kind === 'error' ? 'red' : undefined} dimColor={style.dimBody}>
+            {displayText}
+          </Text>
+        </Box>
+      )}
     </Box>
   );
 }
+
+interface StaticFeedProps {
+  entries: FeedEntry[];
+  epoch: number;
+}
+
+/**
+ * Renders completed feed entries once into native terminal scrollback via Ink <Static>,
+ * so typing or blinking cursors never re-render historical messages or clear the screen.
+ */
+export const StaticFeed = React.memo(function StaticFeed({
+  entries,
+  epoch,
+}: StaticFeedProps): React.ReactElement {
+  return (
+    <Static key={epoch} items={entries}>
+      {(entry) => <FeedItem key={entry.id} entry={entry} />}
+    </Static>
+  );
+});
+
+interface ActiveStreamCardProps {
+  entry: FeedEntry | null;
+  maxLines: number;
+}
+
+export const ActiveStreamCard = React.memo(function ActiveStreamCard({
+  entry,
+  maxLines,
+}: ActiveStreamCardProps): React.ReactElement | null {
+  if (!entry) return null;
+  return <FeedItem entry={entry} maxLines={Math.max(3, maxLines)} />;
+});
+
+export const WelcomeHint = React.memo(function WelcomeHint(): React.ReactElement {
+  return (
+    <Box flexDirection="column" paddingX={1} marginBottom={1}>
+      <Text color="white">
+        Ready. Questions &amp; quick git/CLI tasks run in 1 turn; coding tasks split{' '}
+        <Text bold color="magenta">
+          Planner
+        </Text>{' '}
+        →{' '}
+        <Text bold color="green">
+          Implementer
+        </Text>{' '}
+        across separate 5h quotas.
+      </Text>
+      <Text dimColor>/models · /effort · /compact · /plan · /direct · /ask · /usage · /help</Text>
+    </Box>
+  );
+});

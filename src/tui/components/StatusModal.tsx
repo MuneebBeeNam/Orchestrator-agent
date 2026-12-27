@@ -1,5 +1,6 @@
 import React from 'react';
 import { Box, Text, useInput } from 'ink';
+import { formatDetailedQuotaLines, pickFresherQuota } from '../../orchestrator/quota.js';
 import type { ProviderId, ProviderStatus, ProviderTelemetry } from '../../types.js';
 
 interface StatusModalProps {
@@ -48,6 +49,8 @@ export function StatusModal({
       <Box flexDirection="column" gap={1} marginTop={1}>
         {statuses.map((st) => {
           const stats = telemetry[st.id];
+          const quota = pickFresherQuota(st.quota, stats?.quota);
+          const quotaLines = formatDetailedQuotaLines(quota);
           const statusColor = !st.installed
             ? 'gray'
             : stats?.rateLimitedAt
@@ -72,7 +75,12 @@ export function StatusModal({
                 </Text>
               </Box>
 
-              {st.quota?.summary && <Text color="cyan"> Live Quota: {st.quota.summary}</Text>}
+              {quotaLines.map((line, idx) => (
+                <Text key={`${st.id}-quota-${idx}`} color="cyan">
+                  {'  '}
+                  {line}
+                </Text>
+              ))}
 
               <Text dimColor>
                 {'  '}Session telemetry: {stats?.turns ?? 0} turns · in {stats?.inputTokens ?? 0} /

@@ -231,4 +231,132 @@ describe('OrchestrationEngine', () => {
     expect(snap.telemetry.codex.turns).toBe(1);
     expect(snap.telemetry.antigravity.turns).toBe(1);
   });
+
+  it('skips planning for simple questions and git ops in smart routing mode and auto-selects low effort', async () => {
+    const cwd = await makeTempDir();
+    const session = await createWorkspaceSession(cwd);
+    const config = {
+      ...getDefaultConfig(),
+      mode: 'gated' as const,
+      smartRouting: true,
+      planner: { provider: 'claude' as const, model: 'claude-opus-5-6', effort: 'auto' as const },
+      implementer: { provider: 'codex' as const, model: 'gpt-5.4', effort: 'auto' as const },
+    };
+
+    const claudeCalls: ProviderRunRequest[] = [];
+    const codexCalls: ProviderRunRequest[] = [];
+
+    const claude = createMockAdapter('claude', async (req) => {
+      claudeCalls.push(req);
+      return { text: 'src/cli.ts parses CLI flags and launches the Ink TUI.' };
+    });
+    const codex = createMockAdapter('codex', async (req) => {
+      codexCalls.push(req);
+      return { text: 'Pushed master to origin cleanly.' };
+    });
+
+    const engine = new OrchestrationEngine({
+      cwd,
+      config,
+      session,
+      registry: { getAdapter: (id) => (id === 'claude' ? claude : codex) },
+      gitContext: async () => ({ branch: 'master', status: '' }),
+    });
+
+    // 1. Simple question -> single read-only answer turn, no plan file, no implementer call
+    await engine.startTask('what does src/cli.ts do?');
+    let snap = engine.getSnapshot();
+    expect(snap.phase).toBe('completed');
+    expect(snap.activePlan).toBeNull();
+    expect(snap.activeRouting?.route).toBe('answer');
+    expect(claudeCalls).toHaveLength(1);
+    expect(claudeCalls[0]?.effort).toBe('low');
+    expect(codexCalls).toHaveLength(0);
+
+    // 2. Simple git push -> single direct implementer turn, no planner call
+    await engine.startTask('push to github');
+    snap = engine.getSnapshot();
+    expect(snap.phase).toBe('completed');
+    expect(snap.activePlan).toBeNull();
+    expect(snap.activeRouting?.route).toBe('direct');
+    expect(claudeCalls).toHaveLength(1);
+    expect(codexCalls).toHaveLength(1);
+    expect(codexCalls[0]?.effort).toBe('low');
+
+    // 3. Explicit /plan override forces planning even on a short task
+    await engine.startTask('push to github', { forceRoute: 'orchestrate' });
+    snap = engine.getSnapshot();
+    expect(snap.phase).toBe('awaiting_approval');
+    expect(snap.activePlan).not.toBeNull();
+    expect(claudeCalls).toHaveLength(2);
+  });
+
+  it('compacts session context, resets provider sessions, and injects summary once per fresh provider turn', async () => {
+    const cwd = await makeTempDir();
+    const session = await createWorkspaceSession(cwd);
+    const config = {
+      ...getDefaultConfig(),
+      mode: 'gated' as const,
+      smartRouting: true,
+    };
+
+    const claudeCalls: ProviderRunRequest[] = [];
+    const codexCalls: ProviderRunRequest[] = [];
+
+    const claude = createMockAdapter('claude', async (req) => {
+      claudeCalls.push(req);
+      if (req.prompt.includes('Session Compaction Request')) {
+        return { text: '## Compacted Summary\n- Built parser\n- Ready for next step' };
+      }
+      return { text: 'Answer from Claude', sessionId: 'cl-old-1' };
+    });
+
+    const codex = createMockAdapter('codex', async (req) => {
+      codexCalls.push(req);
+      return { text: 'Ran tests cleanly', sessionId: 'cx-old-1' };
+    });
+
+    const engine = new OrchestrationEngine({
+      cwd,
+      config,
+      session,
+      registry: { getAdapter: (id) => (id === 'claude' ? claude : codex) },
+      gitContext: async () => ({ branch: 'master', status: 'M src/cli.ts' }),
+    });
+
+    await engine.startTask('what does src/cli.ts do?');
+    await engine.startTask('run npm test');
+    expect(engine.getSnapshot().session.providerSessions.claude).toBe('cl-old-1');
+    expect(engine.getSnapshot().session.providerSessions.codex).toBe('cx-old-1');
+
+    const compacted = await engine.compactSession({ focus: 'keep CLI refactor notes' });
+    expect(compacted).not.toBeNull();
+    expect(compacted?.usedAi).toBe(true);
+    expect(compacted?.clearedProviders).toEqual(expect.arrayContaining(['claude', 'codex']));
+    const artifactContent = await fs.readFile(compacted!.artifactPath, 'utf8');
+    expect(artifactContent).toContain('Compacted Summary');
+
+    const afterCompact = engine.getSnapshot();
+    expect(afterCompact.session.providerSessions).toEqual({});
+    expect(afterCompact.session.compactedCount).toBe(1);
+    expect(afterCompact.feed).toHaveLength(1);
+    expect(afterCompact.feed[0]?.title).toBe('Session Compacted');
+
+    // First post-compact turn on codex starts fresh (no --resume) and receives compacted context once
+    await engine.startTask('run npm test');
+    expect(codexCalls[1]?.sessionId).toBeUndefined();
+    expect(codexCalls[1]?.prompt).toContain('<compacted_session_context>');
+    expect(codexCalls[1]?.prompt).toContain('Compacted Summary');
+
+    // Second post-compact turn on codex resumes fresh session without re-injecting compacted context
+    await engine.startTask('run npm test');
+    expect(codexCalls[2]?.sessionId).toBe('cx-old-1');
+    expect(codexCalls[2]?.prompt).not.toContain('<compacted_session_context>');
+
+    // Fast deterministic compaction works with zero provider calls
+    const beforeFastClaudeCount = claudeCalls.length;
+    const fastCompact = await engine.compactSession({ fast: true });
+    expect(fastCompact?.usedAi).toBe(false);
+    expect(claudeCalls).toHaveLength(beforeFastClaudeCount);
+  });
 });

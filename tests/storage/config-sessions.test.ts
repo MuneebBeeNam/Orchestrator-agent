@@ -9,12 +9,15 @@ import {
   saveConfig,
 } from '../../src/storage/config.js';
 import {
+  applySessionCompaction,
   attachProviderSessionId,
   createWorkspaceSession,
   listPlanFiles,
   listWorkspaceSessions,
   loadWorkspaceSession,
+  markCompactionDelivered,
   reloadPlanArtifact,
+  saveCompactionArtifact,
   savePlanArtifact,
   saveWorkspaceSession,
   slugify,
@@ -61,9 +64,41 @@ describe('storage/config', () => {
     const loaded = await loadConfig(cfgPath);
     expect(loaded.existed).toBe(true);
     expect(loaded.config.mode).toBe('auto');
+    expect(loaded.config.smartRouting).toBe(true);
     expect(loaded.config.reviewPass).toBe(true);
     expect(loaded.config.planner.provider).toBe('antigravity');
     expect(loaded.config.planner.effort).toBe('xhigh');
+  });
+
+  it('migrates legacy Claude aliases (opus/sonnet) and defaults smartRouting & auto effort', async () => {
+    const dir = await makeTempDir('orch-legacy-');
+    const cfgPath = path.join(dir, 'config.json');
+    await fs.writeFile(
+      cfgPath,
+      JSON.stringify({
+        version: 1,
+        planner: { provider: 'claude', model: 'opus', effort: 'high' },
+        implementer: { provider: 'claude', model: 'sonnet', effort: 'medium' },
+        mode: 'gated',
+        reviewPass: false,
+        implementerPermissionPolicy: 'accept-edits',
+        customModels: [],
+      }),
+      'utf8',
+    );
+
+    const loaded = await loadConfig(cfgPath);
+    expect(loaded.existed).toBe(true);
+    expect(loaded.config.planner.model).toBe('claude-opus-5-6');
+    expect(loaded.config.implementer.model).toBe('claude-sonnet-5-6');
+    expect(loaded.config.smartRouting).toBe(true);
+    expect(loaded.config.implementerPermissionPolicy).toBe('auto');
+
+    const defaults = getDefaultConfig();
+    expect(defaults.planner.effort).toBe('auto');
+    expect(defaults.implementer.effort).toBe('auto');
+    expect(defaults.planner.model).toBe('claude-opus-5-6');
+    expect(defaults.implementerPermissionPolicy).toBe('auto');
   });
 
   it('picks two distinct connected providers in pickSmartDefaults to isolate 5h quotas', () => {
@@ -159,5 +194,16 @@ describe('storage/sessions', () => {
     const all = await listWorkspaceSessions(dir);
     expect(all).toHaveLength(1);
     expect(all[0]?.id).toBe(session.id);
+
+    const compactPath = await saveCompactionArtifact(dir, session.id, '# Compacted Notes');
+    expect(await fs.readFile(compactPath, 'utf8')).toContain('# Compacted Notes');
+
+    const compacted = applySessionCompaction(session, '# Compacted Notes');
+    expect(compacted.providerSessions).toEqual({});
+    expect(compacted.compactedCount).toBe(1);
+    expect(compacted.compactedDeliveredTo).toEqual([]);
+
+    const delivered = markCompactionDelivered(compacted, 'claude');
+    expect(delivered.compactedDeliveredTo).toEqual(['claude']);
   });
 });

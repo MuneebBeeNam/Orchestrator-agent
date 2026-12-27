@@ -12,9 +12,234 @@ import type {
   QuotaInfo,
 } from '../types.js';
 import { getBuiltinModelsForProvider, mergeCustomModels } from './catalog.js';
-import { execCapture, findBinary, runStreamingCommand } from './process.js';
+import { execCapture, execJsonRpc, findBinary, runStreamingCommand } from './process.js';
 import { detectRateLimit } from './rateLimit.js';
 import type { BuiltCommand, ProviderAdapter, StreamParserState } from './types.js';
+
+const SUPPORTED_CODEX_EFFORTS = new Set<EffortLevel>([
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+export function parseCodexModelsJson(stdout: string): ModelDescriptor[] {
+  const jsonStart = stdout.indexOf('{');
+  if (jsonStart === -1) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout.slice(jsonStart)) as unknown;
+  } catch {
+    return [];
+  }
+
+  if (!parsed || typeof parsed !== 'object') return [];
+  const rawModels = (parsed as Record<string, unknown>).models;
+  if (!Array.isArray(rawModels)) return [];
+
+  interface RawCodexModel {
+    slug?: unknown;
+    display_name?: unknown;
+    description?: unknown;
+    visibility?: unknown;
+    priority?: unknown;
+    default_reasoning_level?: unknown;
+    supported_reasoning_levels?: unknown;
+  }
+
+  const typed = rawModels.filter((m): m is RawCodexModel => Boolean(m && typeof m === 'object'));
+  const hasVisibleList = typed.some((m) => m.visibility === 'list');
+  const filtered = hasVisibleList ? typed.filter((m) => m.visibility === 'list') : typed;
+
+  filtered.sort((a, b) => {
+    const pa = typeof a.priority === 'number' ? a.priority : 999;
+    const pb = typeof b.priority === 'number' ? b.priority : 999;
+    return pa - pb;
+  });
+
+  const results: ModelDescriptor[] = [];
+  const seen = new Set<string>();
+
+  for (const m of filtered) {
+    const slug = typeof m.slug === 'string' ? m.slug.trim() : '';
+    if (!slug || seen.has(slug.toLowerCase())) continue;
+    seen.add(slug.toLowerCase());
+
+    const label =
+      typeof m.display_name === 'string' && m.display_name.trim().length > 0
+        ? m.display_name.trim()
+        : slug;
+    const description =
+      typeof m.description === 'string' && m.description.trim().length > 0
+        ? m.description.trim()
+        : 'Discovered from local codex CLI';
+
+    const rawLevels = Array.isArray(m.supported_reasoning_levels)
+      ? m.supported_reasoning_levels
+      : [];
+    const efforts: EffortLevel[] = [];
+    for (const lvl of rawLevels) {
+      const eff =
+        lvl && typeof lvl === 'object'
+          ? (lvl as Record<string, unknown>).effort
+          : typeof lvl === 'string'
+            ? lvl
+            : undefined;
+      if (
+        typeof eff === 'string' &&
+        SUPPORTED_CODEX_EFFORTS.has(eff as EffortLevel) &&
+        !efforts.includes(eff as EffortLevel)
+      ) {
+        efforts.push(eff as EffortLevel);
+      }
+    }
+    const supportedEfforts: EffortLevel[] =
+      efforts.length > 0 ? efforts : ['low', 'medium', 'high', 'xhigh'];
+
+    const defRaw =
+      typeof m.default_reasoning_level === 'string' ? m.default_reasoning_level : undefined;
+    const defaultEffort: EffortLevel =
+      defRaw && supportedEfforts.includes(defRaw as EffortLevel)
+        ? (defRaw as EffortLevel)
+        : (supportedEfforts[Math.min(1, supportedEfforts.length - 1)] ?? 'medium');
+
+    const lower = slug.toLowerCase();
+    const prio = typeof m.priority === 'number' ? m.priority : 99;
+    const tier: ModelDescriptor['tier'] =
+      prio <= 2 || lower.includes('astra') || lower === 'o3'
+        ? 'flagship'
+        : lower.includes('luna') || /\bmini\b/.test(lower)
+          ? 'fast'
+          : 'balanced';
+
+    results.push({
+      provider: 'codex',
+      id: slug,
+      label,
+      description,
+      tier,
+      supportedEfforts,
+      defaultEffort,
+      source: 'discovered',
+    });
+  }
+
+  return results;
+}
+
+function clampPercent(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function epochToIso(raw: unknown): string | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  const ms = raw > 1e12 ? raw : raw * 1000;
+  return new Date(ms).toISOString();
+}
+
+export function parseCodexRateLimitsResult(result: unknown): QuotaInfo | null {
+  if (!result || typeof result !== 'object') return null;
+  const obj = result as Record<string, unknown>;
+
+  const byLimitId =
+    obj.rateLimitsByLimitId && typeof obj.rateLimitsByLimitId === 'object'
+      ? (obj.rateLimitsByLimitId as Record<string, unknown>)
+      : undefined;
+
+  const container =
+    (obj.rateLimits && typeof obj.rateLimits === 'object'
+      ? (obj.rateLimits as Record<string, unknown>)
+      : undefined) ??
+    (byLimitId?.codex && typeof byLimitId.codex === 'object'
+      ? (byLimitId.codex as Record<string, unknown>)
+      : undefined) ??
+    obj;
+
+  interface CodexWindow {
+    usedPercent?: unknown;
+    used_percent?: unknown;
+    windowDurationMins?: unknown;
+    window_minutes?: unknown;
+    resetsAt?: unknown;
+    resets_at?: unknown;
+  }
+
+  const primary =
+    container.primary && typeof container.primary === 'object'
+      ? (container.primary as CodexWindow)
+      : undefined;
+  const secondary =
+    container.secondary && typeof container.secondary === 'object'
+      ? (container.secondary as CodexWindow)
+      : undefined;
+
+  const windows = [primary, secondary].filter((w): w is CodexWindow => Boolean(w));
+  if (windows.length === 0) return null;
+
+  const getWindowMins = (w: CodexWindow): number | undefined => {
+    const val = w.windowDurationMins ?? w.window_minutes;
+    return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+  };
+  const getUsedPct = (w: CodexWindow): number | undefined => {
+    const val = w.usedPercent ?? w.used_percent;
+    return typeof val === 'number' && Number.isFinite(val) ? clampPercent(val) : undefined;
+  };
+
+  const fiveHourWindow =
+    windows.find((w) => {
+      const mins = getWindowMins(w);
+      return mins !== undefined && mins >= 240 && mins <= 360;
+    }) ??
+    (primary && (getWindowMins(primary) === undefined || getWindowMins(primary)! <= 360)
+      ? primary
+      : undefined);
+
+  const weeklyWindow =
+    windows.find((w) => {
+      const mins = getWindowMins(w);
+      return mins !== undefined && mins >= 6000;
+    }) ?? (secondary && secondary !== fiveHourWindow ? secondary : undefined);
+
+  const fiveHourUsedPercent = fiveHourWindow ? getUsedPct(fiveHourWindow) : undefined;
+  const fiveHourRemainingPercent =
+    fiveHourUsedPercent !== undefined ? 100 - fiveHourUsedPercent : undefined;
+  const fiveHourResetsAt = fiveHourWindow
+    ? epochToIso(fiveHourWindow.resetsAt ?? fiveHourWindow.resets_at)
+    : undefined;
+
+  const weeklyUsedPercent = weeklyWindow ? getUsedPct(weeklyWindow) : undefined;
+  const weeklyRemainingPercent =
+    weeklyUsedPercent !== undefined ? 100 - weeklyUsedPercent : undefined;
+  const weeklyResetsAt = weeklyWindow
+    ? epochToIso(weeklyWindow.resetsAt ?? weeklyWindow.resets_at)
+    : undefined;
+
+  if (fiveHourRemainingPercent === undefined && weeklyRemainingPercent === undefined) {
+    return null;
+  }
+
+  const fiveHourRemaining =
+    fiveHourRemainingPercent !== undefined ? `5h: ${fiveHourRemainingPercent}% left` : undefined;
+  const weeklyRemaining =
+    weeklyRemainingPercent !== undefined ? `Weekly: ${weeklyRemainingPercent}% left` : undefined;
+  const summary = [fiveHourRemaining, weeklyRemaining].filter(Boolean).join(' | ');
+
+  return {
+    provider: 'codex',
+    summary,
+    fiveHourRemainingPercent,
+    fiveHourUsedPercent,
+    fiveHourResetsAt,
+    weeklyRemainingPercent,
+    weeklyResetsAt,
+    fiveHourRemaining,
+    weeklyRemaining,
+    fetchedAt: new Date().toISOString(),
+  };
+}
 
 function mapCodexEffort(effort: EffortLevel): string {
   if (effort === 'none') return 'low';
@@ -50,9 +275,10 @@ export class CodexAdapter implements ProviderAdapter {
       };
     }
 
-    const [versionRes, authRes] = await Promise.all([
+    const [versionRes, authRes, quotaRes] = await Promise.all([
       execCapture(this.binaryName, ['--version'], { timeoutMs: 5000 }),
       execCapture(this.binaryName, ['login', 'status'], { timeoutMs: 6000 }),
+      this.getUsage().catch(() => null),
     ]);
 
     const versionLine = versionRes.stdout
@@ -88,17 +314,39 @@ export class CodexAdapter implements ProviderAdapter {
       version: versionLine,
       authenticated,
       authDetail,
+      quota: authenticated ? quotaRes : null,
       loginCommand: this.loginCommand,
       installHint: this.installHint,
     };
   }
 
   async listModels(customModels?: CustomModelEntry[]): Promise<ModelDescriptor[]> {
-    return mergeCustomModels(getBuiltinModelsForProvider(this.id), this.id, customModels);
+    const res = await execCapture(this.binaryName, ['debug', 'models'], { timeoutMs: 6000 });
+    const discovered = res.exitCode === 0 ? parseCodexModelsJson(res.stdout) : [];
+    const base = discovered.length > 0 ? discovered : getBuiltinModelsForProvider(this.id);
+    return mergeCustomModels(base, this.id, customModels);
   }
 
   async getUsage(): Promise<QuotaInfo | null> {
-    return null;
+    const exchange = await execJsonRpc(this.binaryName, ['app-server', '--stdio'], {
+      timeoutMs: 6000,
+      requests: [
+        {
+          id: 1,
+          method: 'initialize',
+          params: { clientInfo: { name: 'orchestrator-agent', version: '0.1.0' } },
+        },
+        {
+          id: 2,
+          method: 'account/rateLimits/read',
+          params: {},
+          precedingNotification: { method: 'initialized' },
+        },
+      ],
+    });
+    const resp = exchange.responses.get(2);
+    if (!resp || resp.error !== undefined) return null;
+    return parseCodexRateLimitsResult(resp.result);
   }
 
   buildCommand(req: ProviderRunRequest): BuiltCommand {
@@ -140,8 +388,10 @@ export class CodexAdapter implements ProviderAdapter {
 
     if (req.role === 'planner' || req.role === 'reviewer') {
       args.push('-s', 'read-only');
-    } else {
+    } else if (req.permissionPolicy === 'accept-edits' || req.permissionPolicy === 'edits-only') {
       args.push('-s', 'workspace-write', '--approve-for-me');
+    } else {
+      args.push('--dangerously-bypass-approvals-and-sandbox');
     }
 
     args.push('-');

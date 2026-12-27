@@ -5,6 +5,7 @@ import spawn from 'cross-spawn';
 import { render } from 'ink';
 import React from 'react';
 import { OrchestrationEngine } from './orchestrator/engine.js';
+import { formatDetailedQuotaLines } from './orchestrator/quota.js';
 import { ProviderRegistry } from './providers/registry.js';
 import {
   getConfigPath,
@@ -19,10 +20,10 @@ import {
   loadWorkspaceSession,
 } from './storage/sessions.js';
 import { App } from './tui/App.js';
-import type { EffortLevel, OrchestratorConfig, ProviderId, SlotConfig } from './types.js';
+import type { EffortSetting, OrchestratorConfig, ProviderId, SlotConfig } from './types.js';
 
 const VALID_PROVIDERS: ProviderId[] = ['claude', 'codex', 'antigravity'];
-const VALID_EFFORTS: EffortLevel[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const VALID_EFFORTS: EffortSetting[] = ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 function parseSlotFlag(spec: string, fallback: SlotConfig, effortFlag?: string): SlotConfig {
   const colonIdx = spec.indexOf(':');
@@ -40,8 +41,8 @@ function parseSlotFlag(spec: string, fallback: SlotConfig, effortFlag?: string):
 
   const model = colonIdx >= 0 ? spec.slice(colonIdx + 1).trim() : fallback.model;
   const effort =
-    effortFlag && VALID_EFFORTS.includes(effortFlag as EffortLevel)
-      ? (effortFlag as EffortLevel)
+    effortFlag && VALID_EFFORTS.includes(effortFlag as EffortSetting)
+      ? (effortFlag as EffortSetting)
       : fallback.effort;
 
   return {
@@ -62,19 +63,20 @@ function applyCliOverrides(
     planOnly?: boolean;
     direct?: boolean;
     review?: boolean;
+    smart?: boolean;
   },
 ): OrchestratorConfig {
   const next = structuredClone(base);
   if (opts.planner) {
     next.planner = parseSlotFlag(opts.planner, next.planner, opts.plannerEffort);
-  } else if (opts.plannerEffort && VALID_EFFORTS.includes(opts.plannerEffort as EffortLevel)) {
-    next.planner.effort = opts.plannerEffort as EffortLevel;
+  } else if (opts.plannerEffort && VALID_EFFORTS.includes(opts.plannerEffort as EffortSetting)) {
+    next.planner.effort = opts.plannerEffort as EffortSetting;
   }
 
   if (opts.impl) {
     next.implementer = parseSlotFlag(opts.impl, next.implementer, opts.implEffort);
-  } else if (opts.implEffort && VALID_EFFORTS.includes(opts.implEffort as EffortLevel)) {
-    next.implementer.effort = opts.implEffort as EffortLevel;
+  } else if (opts.implEffort && VALID_EFFORTS.includes(opts.implEffort as EffortSetting)) {
+    next.implementer.effort = opts.implEffort as EffortSetting;
   }
 
   if (opts.direct) next.mode = 'direct';
@@ -82,6 +84,7 @@ function applyCliOverrides(
   else if (opts.auto) next.mode = 'auto';
 
   if (opts.review) next.reviewPass = true;
+  if (opts.smart === false) next.smartRouting = false;
   return next;
 }
 
@@ -116,11 +119,18 @@ program
   )
   .version('0.1.0')
   .option('--resume [sessionId]', 'Resume the most recent or specified workspace session')
-  .option('--planner <provider:model>', 'Override Planner slot (e.g. claude:opus)')
-  .option('--planner-effort <level>', 'Override Planner effort (none|low|medium|high|xhigh|max)')
+  .option('--planner <provider:model>', 'Override Planner slot (e.g. claude:claude-opus-5-6)')
+  .option(
+    '--planner-effort <level>',
+    'Override Planner effort (auto|none|low|medium|high|xhigh|max)',
+  )
   .option('--impl <provider:model>', 'Override Implementer slot (e.g. codex:gpt-5.4)')
-  .option('--impl-effort <level>', 'Override Implementer effort (none|low|medium|high|xhigh|max)')
+  .option(
+    '--impl-effort <level>',
+    'Override Implementer effort (auto|none|low|medium|high|xhigh|max)',
+  )
   .option('--auto', 'Automatically hand off approved plans without waiting at the approval gate')
+  .option('--no-smart', 'Disable smart routing (always run Planner before Implementer)')
   .option('--review', 'Enable post-implementation Planner diff review pass')
   .action(async (opts) => {
     const cwd = process.cwd();
@@ -143,7 +153,7 @@ program
       resolveSession(cwd, opts.resume),
     ]);
 
-    const engine = new OrchestrationEngine({ cwd, registry, config, session });
+    const engine = new OrchestrationEngine({ cwd, registry, config, session, models });
     const app = render(
       React.createElement(App, {
         cwd,
@@ -153,6 +163,7 @@ program
         initialModels: models,
         onOpenExternalEditor: openExternalEditor,
       }),
+      { exitOnCtrlC: false },
     );
 
     await app.waitUntilExit();
@@ -187,7 +198,9 @@ program
       console.log(`${icon} ${chalk.bold(st.displayName)} (${st.binaryName}) — ${stateText}`);
       if (st.version) console.log(chalk.dim(`    version: ${st.version}`));
       if (st.binaryPath) console.log(chalk.dim(`    binary:  ${st.binaryPath}`));
-      if (st.quota?.summary) console.log(chalk.cyan(`    quota:   ${st.quota.summary}`));
+      for (const qLine of formatDetailedQuotaLines(st.quota)) {
+        console.log(chalk.cyan(`    ${qLine}`));
+      }
       if (!st.installed) console.log(chalk.yellow(`    install: ${st.installHint}`));
       else if (!st.authenticated) console.log(chalk.yellow(`    login:   ${st.loginCommand}`));
     }
@@ -220,7 +233,7 @@ program
       console.log(`${chalk.bold(st?.displayName ?? provider)} [${headerState}]`);
       for (const m of models.filter((entry) => entry.provider === provider)) {
         console.log(
-          `  • ${chalk.white(m.id.padEnd(20))} ${chalk.dim(m.tier.padEnd(10))} efforts: ${chalk.cyan(m.supportedEfforts.join(','))} (${m.source})`,
+          `  • ${chalk.white(m.label.padEnd(28))} ${chalk.dim(m.id.padEnd(26))} ${chalk.dim(m.tier.padEnd(10))} efforts: ${chalk.cyan(`auto,${m.supportedEfforts.join(',')}`)} (${m.source})`,
         );
       }
       console.log('');
@@ -230,13 +243,14 @@ program
 program
   .command('run <task>')
   .description('Run a headless Plan -> Implement orchestration pipeline directly from the CLI')
-  .option('--planner <provider:model>', 'Planner slot (e.g. claude:opus)')
-  .option('--planner-effort <level>', 'Planner effort level')
+  .option('--planner <provider:model>', 'Planner slot (e.g. claude:claude-opus-5-6)')
+  .option('--planner-effort <level>', 'Planner effort level (auto|none|low|medium|high|xhigh|max)')
   .option('--impl <provider:model>', 'Implementer slot (e.g. codex:gpt-5.4)')
-  .option('--impl-effort <level>', 'Implementer effort level')
+  .option('--impl-effort <level>', 'Implementer effort level (auto|none|low|medium|high|xhigh|max)')
   .option('--auto', 'Skip interactive approval prompt and implement immediately')
   .option('--plan-only', 'Only generate and save the plan artifact')
   .option('--direct', 'Run directly with the Implementer without planning')
+  .option('--no-smart', 'Disable smart routing (always run Planner before Implementer)')
   .option('--review', 'Run Planner diff verification after implementation')
   .action(async (task: string, opts) => {
     const cwd = process.cwd();
@@ -252,8 +266,11 @@ program
       config = { ...config, planner: smart.planner, implementer: smart.implementer };
     }
     config = applyCliOverrides(config, opts);
-    const session = await createWorkspaceSession(cwd);
-    const engine = new OrchestrationEngine({ cwd, registry, config, session });
+    const [models, session] = await Promise.all([
+      registry.listAllModels(config.customModels),
+      createWorkspaceSession(cwd),
+    ]);
+    const engine = new OrchestrationEngine({ cwd, registry, config, session, models });
 
     console.log(
       chalk.cyan(
