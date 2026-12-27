@@ -1,12 +1,14 @@
 import readline from 'node:readline/promises';
 import chalk from 'chalk';
 import { Command } from 'commander';
-import spawn from 'cross-spawn';
 import { render } from 'ink';
 import React from 'react';
+import { version } from '../package.json';
 import { OrchestrationEngine } from './orchestrator/engine.js';
 import { formatDetailedQuotaLines } from './orchestrator/quota.js';
+import { runInteractive } from './providers/process.js';
 import { ProviderRegistry } from './providers/registry.js';
+import { runSetup } from './setup.js';
 import {
   getConfigPath,
   getDefaultConfig,
@@ -20,10 +22,17 @@ import {
   loadWorkspaceSession,
 } from './storage/sessions.js';
 import { App } from './tui/App.js';
-import type { EffortSetting, OrchestratorConfig, ProviderId, SlotConfig } from './types.js';
+import type {
+  EffortSetting,
+  ImplementerPermissionPolicy,
+  OrchestratorConfig,
+  ProviderId,
+  SlotConfig,
+} from './types.js';
 
 const VALID_PROVIDERS: ProviderId[] = ['claude', 'codex', 'antigravity'];
 const VALID_EFFORTS: EffortSetting[] = ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const VALID_POLICIES: ImplementerPermissionPolicy[] = ['sandboxed', 'edits-only', 'full-access'];
 
 function parseSlotFlag(spec: string, fallback: SlotConfig, effortFlag?: string): SlotConfig {
   const colonIdx = spec.indexOf(':');
@@ -64,6 +73,7 @@ function applyCliOverrides(
     direct?: boolean;
     review?: boolean;
     smart?: boolean;
+    permissions?: string;
   },
 ): OrchestratorConfig {
   const next = structuredClone(base);
@@ -85,17 +95,37 @@ function applyCliOverrides(
 
   if (opts.review) next.reviewPass = true;
   if (opts.smart === false) next.smartRouting = false;
+  if (opts.permissions !== undefined) {
+    const policy = VALID_POLICIES.find((p) => p === opts.permissions);
+    if (!policy) {
+      throw new Error(
+        `Unknown permission policy "${opts.permissions}". Use ${VALID_POLICIES.join(', ')}.`,
+      );
+    }
+    next.implementerPermissionPolicy = policy;
+  }
   return next;
 }
 
 async function openExternalEditor(filePath: string): Promise<void> {
   const editor =
     process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi');
-  await new Promise<void>((resolve) => {
-    const child = spawn(editor, [filePath], { stdio: 'inherit' });
-    child.on('close', () => resolve());
-    child.on('error', () => resolve());
-  });
+  await runInteractive(editor, [filePath]);
+}
+
+async function confirmInTerminal(question: string): Promise<boolean> {
+  if (!process.stdin.isTTY) return false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await rl.question(chalk.yellow(`${question} [Y/n]: `))).trim().toLowerCase();
+    return answer === '' || answer === 'y' || answer === 'yes';
+  } finally {
+    rl.close();
+  }
+}
+
+function describeConfigIssue(issue: string): string {
+  return `${getConfigPath()} could not be used, so defaults apply for now: ${issue}\nYour file is unchanged. If settings are saved, it is first copied to config.invalid-<time>.json next to it.`;
 }
 
 async function resolveSession(cwd: string, resumeFlag?: string | boolean) {
@@ -117,14 +147,16 @@ program
   .description(
     'Multi-provider AI CLI orchestrator (Claude Pro, OpenAI Codex, Google Antigravity) with separate 5-hour limits.',
   )
-  .version('0.1.0')
+  .version(version)
+  // `orch run` shares flags with `orch`; without this the parent command swallows them silently.
+  .enablePositionalOptions()
   .option('--resume [sessionId]', 'Resume the most recent or specified workspace session')
   .option('--planner <provider:model>', 'Override Planner slot (e.g. claude:claude-opus-5-6)')
   .option(
     '--planner-effort <level>',
     'Override Planner effort (auto|none|low|medium|high|xhigh|max)',
   )
-  .option('--impl <provider:model>', 'Override Implementer slot (e.g. codex:gpt-5.4)')
+  .option('--impl <provider:model>', 'Override Implementer slot (e.g. codex:gpt-6.2-sol)')
   .option(
     '--impl-effort <level>',
     'Override Implementer effort (auto|none|low|medium|high|xhigh|max)',
@@ -135,17 +167,17 @@ program
   .action(async (opts) => {
     const cwd = process.cwd();
     const registry = new ProviderRegistry();
-    const [{ config: loadedConfig, existed }, statuses] = await Promise.all([
+    const [{ config: loadedConfig, existed, issue }, statuses] = await Promise.all([
       loadConfig(),
       registry.detectAll(),
     ]);
 
     let config = loadedConfig;
-    if (!existed) {
+    if (!existed || issue) {
       const smart = pickSmartDefaults(statuses);
       config = { ...config, planner: smart.planner, implementer: smart.implementer };
-      await saveConfig(config).catch(() => undefined);
     }
+    if (!existed) await saveConfig(config).catch(() => undefined);
 
     config = applyCliOverrides(config, opts);
     const [models, session] = await Promise.all([
@@ -154,6 +186,7 @@ program
     ]);
 
     const engine = new OrchestrationEngine({ cwd, registry, config, session, models });
+    if (issue) engine.pushSystemMessage('Settings Problem', describeConfigIssue(issue));
     const app = render(
       React.createElement(App, {
         cwd,
@@ -204,7 +237,33 @@ program
       if (!st.installed) console.log(chalk.yellow(`    install: ${st.installHint}`));
       else if (!st.authenticated) console.log(chalk.yellow(`    login:   ${st.loginCommand}`));
     }
+    if (statuses.some((st) => !st.installed || !st.authenticated)) {
+      console.log(chalk.dim('\nRun "orch setup" to install and sign in step by step.'));
+    }
     console.log('');
+  });
+
+program
+  .command('setup')
+  .description('Install missing AI CLIs and sign in to each one, step by step')
+  .action(async () => {
+    const registry = new ProviderRegistry();
+    console.log(chalk.cyan.bold('\norchestrator-agent setup\n'));
+    const ready = await runSetup({
+      detect: () => registry.detectAll(),
+      confirm: confirmInTerminal,
+      run: runInteractive,
+      log: (line) => console.log(line),
+    });
+    if (ready === 0) {
+      console.log(chalk.yellow('\nNo provider is ready yet. At least one is needed.\n'));
+      process.exitCode = 1;
+      return;
+    }
+    console.log(
+      chalk.green(`\n${ready} provider${ready === 1 ? '' : 's'} ready.`) +
+        ' Start with "orch" (or "npx orchestrator-agent" if it is not installed globally).\n',
+    );
   });
 
 program
@@ -245,23 +304,28 @@ program
   .description('Run a headless Plan -> Implement orchestration pipeline directly from the CLI')
   .option('--planner <provider:model>', 'Planner slot (e.g. claude:claude-opus-5-6)')
   .option('--planner-effort <level>', 'Planner effort level (auto|none|low|medium|high|xhigh|max)')
-  .option('--impl <provider:model>', 'Implementer slot (e.g. codex:gpt-5.4)')
+  .option('--impl <provider:model>', 'Implementer slot (e.g. codex:gpt-6.2-sol)')
   .option('--impl-effort <level>', 'Implementer effort level (auto|none|low|medium|high|xhigh|max)')
   .option('--auto', 'Skip interactive approval prompt and implement immediately')
   .option('--plan-only', 'Only generate and save the plan artifact')
   .option('--direct', 'Run directly with the Implementer without planning')
   .option('--no-smart', 'Disable smart routing (always run Planner before Implementer)')
   .option('--review', 'Run Planner diff verification after implementation')
+  .option(
+    '--permissions <policy>',
+    'Implementer permissions for this run (sandboxed|edits-only|full-access)',
+  )
   .action(async (task: string, opts) => {
     const cwd = process.cwd();
     const registry = new ProviderRegistry();
-    const [{ config: loaded, existed }, statuses] = await Promise.all([
+    const [{ config: loaded, existed, issue }, statuses] = await Promise.all([
       loadConfig(),
       registry.detectAll(),
     ]);
 
+    if (issue) console.error(chalk.yellow(describeConfigIssue(issue)));
     let config = loaded;
-    if (!existed) {
+    if (!existed || issue) {
       const smart = pickSmartDefaults(statuses);
       config = { ...config, planner: smart.planner, implementer: smart.implementer };
     }
@@ -283,7 +347,8 @@ program
       const latest = snap.feed[snap.feed.length - 1];
       if (!latest) return;
       const already = printedLengthById.get(latest.id) ?? 0;
-      if (already === 0) {
+      if (!printedLengthById.has(latest.id)) {
+        printedLengthById.set(latest.id, 0);
         process.stdout.write(
           `\n${chalk.bold(`[${latest.title}]`)}${latest.subtitle ? chalk.dim(` (${latest.subtitle})`) : ''}\n`,
         );
@@ -300,12 +365,7 @@ program
     if (snap.phase === 'awaiting_approval' && snap.activePlan) {
       console.log(chalk.yellow(`\n\nPlan saved to: ${snap.activePlan.filePath}`));
       if (process.stdin.isTTY) {
-        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-        const answer = (await rl.question(chalk.yellow('Approve and run Implementer? [Y/n]: ')))
-          .trim()
-          .toLowerCase();
-        rl.close();
-        if (answer === '' || answer === 'y' || answer === 'yes') {
+        if (await confirmInTerminal('Approve and run Implementer?')) {
           printedLengthById = new Map();
           await engine.approvePlan();
           snap = engine.getSnapshot();
@@ -318,7 +378,7 @@ program
       }
     }
 
-    if (snap.phase === 'failed' || snap.phase === 'rate_limited') {
+    if (['failed', 'rate_limited', 'needs_attention'].includes(snap.phase)) {
       process.exitCode = 1;
     }
   });
@@ -331,14 +391,18 @@ program
     const cfgPath = getConfigPath();
     if (opts.reset) {
       const defaults = getDefaultConfig();
-      await saveConfig(defaults, cfgPath);
+      const { backupPath } = await saveConfig(defaults, cfgPath);
+      if (backupPath) console.log(chalk.yellow(`Kept the unreadable file as ${backupPath}`));
       console.log(chalk.green(`Reset configuration at ${cfgPath}`));
       console.log(JSON.stringify(defaults, null, 2));
       return;
     }
 
-    const { config, existed } = await loadConfig(cfgPath);
-    console.log(chalk.cyan(`Config path: ${cfgPath} (${existed ? 'saved' : 'defaults'})`));
+    const { config, existed, issue } = await loadConfig(cfgPath);
+    if (issue) console.error(chalk.yellow(describeConfigIssue(issue)));
+    console.log(
+      chalk.cyan(`Config path: ${cfgPath} (${existed && !issue ? 'saved' : 'defaults'})`),
+    );
     console.log(JSON.stringify(config, null, 2));
   });
 

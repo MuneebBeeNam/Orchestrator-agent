@@ -40,20 +40,54 @@ describe('CodexAdapter', () => {
       sessionId: 'thread-999',
     });
 
-    expect(built.args.slice(0, 4)).toEqual(['exec', 'resume', 'thread-999', '--json']);
+    expect(built.args.slice(0, 5)).toEqual([
+      'exec',
+      '--approve-for-me',
+      'resume',
+      'thread-999',
+      '--json',
+    ]);
     expect(built.args[built.args.length - 1]).toBe('-');
   });
 
-  it('uses auto headless bypass for auto policy and workspace-write for edits-only', () => {
-    const autoCmd = adapter.buildCommand({
+  it('keeps a resumed planner or reviewer read-only', () => {
+    for (const role of ['planner', 'reviewer'] as const) {
+      const { args } = adapter.buildCommand({
+        role,
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+        prompt: 'Review',
+        cwd: '/repo',
+        sessionId: 'thread-1',
+        permissionPolicy: 'full-access',
+      });
+      expect(args.slice(0, 5)).toEqual(['exec', '-s', 'read-only', 'resume', 'thread-1']);
+      expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    }
+  });
+
+  it('sandboxes by default and bypasses the sandbox only for full-access', () => {
+    const defaultCmd = adapter.buildCommand({
+      role: 'implementer',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      prompt: 'Edit file',
+      cwd: '/repo',
+    });
+    // Codex rejects `--approve-for-me` combined with `-s`.
+    expect(defaultCmd.args).toContain('--approve-for-me');
+    expect(defaultCmd.args).not.toContain('-s');
+    expect(defaultCmd.args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+
+    const fullAccessCmd = adapter.buildCommand({
       role: 'implementer',
       model: 'gpt-6.2-sol',
       effort: 'medium',
       prompt: 'Commit and push',
       cwd: '/repo',
-      permissionPolicy: 'auto',
+      permissionPolicy: 'full-access',
     });
-    expect(autoCmd.args).toContain('--dangerously-bypass-approvals-and-sandbox');
+    expect(fullAccessCmd.args).toContain('--dangerously-bypass-approvals-and-sandbox');
 
     const editsOnlyCmd = adapter.buildCommand({
       role: 'implementer',
@@ -63,9 +97,8 @@ describe('CodexAdapter', () => {
       cwd: '/repo',
       permissionPolicy: 'edits-only',
     });
-    expect(editsOnlyCmd.args).toEqual(
-      expect.arrayContaining(['-s', 'workspace-write', '--approve-for-me']),
-    );
+    expect(editsOnlyCmd.args).toEqual(expect.arrayContaining(['-s', 'workspace-write']));
+    expect(editsOnlyCmd.args).not.toContain('--approve-for-me');
     expect(editsOnlyCmd.args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
   });
 

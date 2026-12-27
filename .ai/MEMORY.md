@@ -44,15 +44,30 @@
 - **Decision**: Use a pure, deterministic classifier (`src/orchestrator/router.ts`) to route simple read-only questions (`answer`) and simple operational/git tasks (`direct`) in 1 turn while routing multi-step coding work (`orchestrate`) through Plan -> Approve -> Implement, and resolve `effort: 'auto'` to a concrete `EffortLevel` clamped to each model's `supportedEfforts` before calling provider adapters. `/compact` synthesizes a handoff summary (or deterministic local fallback with `--fast`), clears linked native `providerSessions` (`--resume` IDs) to free context windows, and injects the compact summary once per fresh provider turn.
 - **Why**: Prevents burning 2× quota on trivial questions/git pushes, adapts reasoning effort automatically while preserving manual overrides, and keeps provider adapters strictly concrete (ADR-003).
 
+### ADR-008: Sandboxed Implementer & Role-Scoped Sessions
+
+- **Decision**: `implementerPermissionPolicy` is `sandboxed` (default), `edits-only` or `full-access`. Native sessions are keyed `<provider>:<planner|implementer>`, and sandbox flags are passed on every turn, including resumed ones.
+- **Why**: Directly routed tasks skip the approval gate, so the default must not disable provider safety checks. Codex stores the sandbox in the session: sharing one between roles either gave the Planner write access or left the Implementer read-only.
+
+### ADR-009: Review Verdicts Decide the Outcome
+
+- **Decision**: The review must state `APPROVED` or `CHANGES REQUIRED`. Findings trigger at most two fix-and-review rounds; anything not approved ends as `needs_attention`. Reviews diff against a tree snapshot taken at approval (`git add -A` + `write-tree` on a temporary index).
+- **Why**: Plain `git diff` misses new, staged and committed files and mixes in the user's earlier changes, and rejected work was recorded as completed.
+
+### ADR-010: Pre-Wrapped Rows & Row Budget
+
+- **Decision**: Markdown, plans and diffs are converted to styled rows that already fit the width (`src/tui/text.ts`, `markdown.ts`, `diff.ts`). `App.tsx` splits the terminal height into a budget that every panel must respect; `tests/tui/app.test.ts` checks it at several sizes.
+- **Why**: ADR-006 needs exact heights. Letting Ink wrap long lines made them unknowable. Provider output is also sanitized there, so escape sequences cannot reach the terminal.
+
 ---
 
 ## Verified External CLI Compatibility Notes
 
-| CLI      | Tested Version | Headless JSON Streaming                                               | Effort Flag                                      | Read-Only / Plan Mode    | Edit Mode                             | Resume Flag                        |
-| :------- | :------------- | :-------------------------------------------------------------------- | :----------------------------------------------- | :----------------------- | :------------------------------------ | :--------------------------------- |
-| `claude` | `2.1.357`      | `-p --output-format stream-json --verbose --include-partial-messages` | `--effort <low\|medium\|high\|xhigh\|max>`       | `--permission-mode plan` | `--permission-mode acceptEdits`       | `--resume <sessionId>`             |
-| `codex`  | `0.180.0`      | `exec --json -C <cwd> -o <outFile> -`                                 | `--effort <low\|medium\|high\|xhigh>`            | `-s read-only`           | `-s workspace-write --approve-for-me` | `exec resume <sessionId> --json -` |
-| `agy`    | `1.6.3`        | `--input-format stream-json --output-format stream-json -p=`          | `--effort <none\|low\|medium\|high\|xhigh\|max>` | `--mode plan`            | `--mode accept-edits`                 | `--resume <conversationId>`        |
+| CLI      | Tested Version | Headless JSON Streaming                                               | Effort Flag                                      | Read-Only / Plan Mode    | Edit Mode                       | Resume Flag                                        |
+| :------- | :------------- | :-------------------------------------------------------------------- | :----------------------------------------------- | :----------------------- | :------------------------------ | :------------------------------------------------- |
+| `claude` | `2.1.357`      | `-p --output-format stream-json --verbose --include-partial-messages` | `--effort <low\|medium\|high\|xhigh\|max>`       | `--permission-mode plan` | `--permission-mode acceptEdits` | `--resume <sessionId>`                             |
+| `codex`  | `0.180.0`      | `exec --json -C <cwd> -o <outFile> -`                                 | `--effort <low\|medium\|high\|xhigh>`            | `-s read-only`           | `--approve-for-me`              | `exec <sandbox flags> resume <sessionId> --json -` |
+| `agy`    | `1.6.3`        | `--input-format stream-json --output-format stream-json -p=`          | `--effort <none\|low\|medium\|high\|xhigh\|max>` | `--mode plan`            | `--mode accept-edits`           | `--resume <conversationId>`                        |
 
 ### Known Platform Quirks
 
@@ -60,7 +75,10 @@
 - **Codex stderr warnings**: Codex may print non-fatal `WARNING:` lines to `stderr` (e.g., arg0 temp dir notices); never treat `stderr` warnings as fatal if exit code is `0` and JSONL events succeeded.
 - **Claude `--output-format stream-json` with `-p`**: Requires `--verbose` alongside `--output-format stream-json` in Claude Code CLI.
 - **Antigravity `agy` `-p` flag & stream-json wire format**: In `agy` v1.6.3, `-p` / `--print` expects a string argument—passing `-p --output-format stream-json` causes `-p` to consume `"--output-format"` as the prompt! Always pass `--input-format stream-json --output-format stream-json ... -p=` and send `{"event":"user","message":{"role":"user","content":"..."}}` on `stdin`. Output NDJSON lines use `"event": "init" | "step_update" | "result"`.
-- **Antigravity effort-suffixed model IDs & headless permissions**: Most `agy` models encode effort in their ID (`gemini-4-hydrogen-high`, `claude-opus-5-5-medium`); passing a conflicting `--effort` flag makes `agy` error with `conflicts with --effort=...`. Always omit `--effort` when the model ID ends in `-(none|low|medium|high|xhigh|max)`. In non-interactive `-p=` mode, `--mode accept-edits` auto-denies non-sandboxed shell/git commands (including `git add` on Windows due to `.git/index.lock`) and returns a non-`SUCCESS` `result.status` (e.g. `CANCELLED`); Implementer runs under `auto` permission policy therefore use `--mode auto --dangerously-skip-permissions` while Planner/Reviewer strictly stay `--mode plan`.
+- **Antigravity effort-suffixed model IDs & headless permissions**: Most `agy` models encode effort in their ID (`gemini-4-hydrogen-high`, `claude-opus-5-5-medium`); passing a conflicting `--effort` flag makes `agy` error with `conflicts with --effort=...`. Always omit `--effort` when the model ID ends in `-(none|low|medium|high|xhigh|max)`. In non-interactive `-p=` mode, `--mode accept-edits` auto-denies non-sandboxed shell/git commands (including `git add` on Windows due to `.git/index.lock`) and returns a non-`SUCCESS` `result.status` (e.g. `CANCELLED`); `--mode auto --sandbox` (checked on `agy` 1.6.4, Windows) allows edits and shell commands but still blocks writes to `.git`. The `full-access` policy uses `--mode auto --dangerously-skip-permissions`, while Planner/Reviewer strictly stay `--mode plan`.
+- **Codex sandbox flags (checked on `codex` 0.180.0, Windows)**: `-s` and `--approve-for-me` cannot be combined; `--approve-for-me` already implies workspace-write. `exec resume` has no sandbox option, but flags placed before `resume` are honored and then stick to the session. Both workspace-write variants block writes to `.git`.
+- **Dim next to bold in Ink 5**: both share the reset code `22`, and Ink drops the change when dim and bold text touch, so the second one renders with the wrong weight. Keep an unstyled space between them.
+- **`<Static>` in Ink**: it prints only items past the count it has already seen, so its list must never shrink within one `feedEpoch`.
 - **Codex live model catalog**: `codex debug models` outputs the user's live model catalog as JSON (filter `visibility === 'list'` sorted by `priority`, skipping any leading `WARNING:` lines).
 - **Antigravity `agy models` & `agy usage` output**: `agy models` emits TSV columns; `agy usage --json` emits structured quota buckets under `command.data.groups[].buckets[]` (`window: '5h' | 'weekly'`, `remaining_fraction`, `reset_time`), while `agy usage` text uses `"Five Hour Limit Remaining"` phrasing. Always prefer `--json` and split TSV on `\t+` first before space heuristics, and avoid matching substring `mini` against `gemini` when classifying model tiers.
 - **Codex live 5-hour quota (`codex app-server --stdio`)**: `codex app-server --stdio` supports line-delimited JSON-RPC (`initialize` -> `initialized` notification -> `account/rateLimits/read`) returning `rateLimits.primary` (`windowDurationMins: 300`, `usedPercent`, `resetsAt` epoch seconds) and `secondary` (`10080` weekly). Always kill the app-server process tree immediately after reading response `id: 2`.

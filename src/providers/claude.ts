@@ -318,9 +318,11 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (req.role === 'planner' || req.role === 'reviewer') {
       args.push('--permission-mode', 'plan');
     } else {
-      const isRestricted =
-        req.permissionPolicy === 'accept-edits' || req.permissionPolicy === 'edits-only';
-      args.push('--permission-mode', isRestricted ? 'acceptEdits' : 'auto');
+      // Claude's auto mode keeps its own safety checks, so it serves both other policies.
+      args.push(
+        '--permission-mode',
+        req.permissionPolicy === 'edits-only' ? 'acceptEdits' : 'auto',
+      );
     }
 
     if (req.sessionId) {

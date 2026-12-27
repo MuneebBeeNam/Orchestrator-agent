@@ -136,6 +136,36 @@ export function formatHeaderQuotaBadge(
   return { text: '5h n/a', dim: true };
 }
 
+export interface QuotaWindow {
+  label: '5h' | 'week';
+  percent: number;
+  reset?: string;
+}
+
+/** The provider's quota windows for display, with a window whose reset time has passed as full. */
+export function getQuotaWindows(quota?: QuotaInfo | null, nowMs = Date.now()): QuotaWindow[] {
+  const toWindow = (
+    label: QuotaWindow['label'],
+    percent?: number,
+    resetsAt?: string,
+    resetLabel?: string,
+  ): QuotaWindow[] => {
+    if (percent === undefined) return [];
+    const countdown = resetsAt ? formatResetCountdown(resetsAt, nowMs) : null;
+    if (countdown?.expired) return [{ label, percent: 100 }];
+    return [{ label, percent, reset: countdown?.text ?? resetLabel }];
+  };
+  return [
+    ...toWindow(
+      '5h',
+      quota?.fiveHourRemainingPercent,
+      quota?.fiveHourResetsAt,
+      quota?.fiveHourResetLabel,
+    ),
+    ...toWindow('week', quota?.weeklyRemainingPercent, quota?.weeklyResetsAt),
+  ];
+}
+
 export function formatDetailedQuotaLines(quota?: QuotaInfo | null, nowMs = Date.now()): string[] {
   if (!quota) return [];
   const lines: string[] = [];

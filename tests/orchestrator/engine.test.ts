@@ -128,7 +128,7 @@ describe('OrchestrationEngine', () => {
     let snap = engine.getSnapshot();
     expect(snap.phase).toBe('awaiting_approval');
     expect(snap.activePlan?.content).toContain('# Initial Plan');
-    expect(snap.session.providerSessions.claude).toBe('cl-sess-1');
+    expect(snap.session.providerSessions['claude:planner']).toBe('cl-sess-1');
     expect(codexCalls).toHaveLength(0);
 
     // Revise plan -> resumes Claude session
@@ -326,8 +326,8 @@ describe('OrchestrationEngine', () => {
 
     await engine.startTask('what does src/cli.ts do?');
     await engine.startTask('run npm test');
-    expect(engine.getSnapshot().session.providerSessions.claude).toBe('cl-old-1');
-    expect(engine.getSnapshot().session.providerSessions.codex).toBe('cx-old-1');
+    expect(engine.getSnapshot().session.providerSessions['claude:planner']).toBe('cl-old-1');
+    expect(engine.getSnapshot().session.providerSessions['codex:implementer']).toBe('cx-old-1');
 
     const compacted = await engine.compactSession({ focus: 'keep CLI refactor notes' });
     expect(compacted).not.toBeNull();

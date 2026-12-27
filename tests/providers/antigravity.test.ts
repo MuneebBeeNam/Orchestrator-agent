@@ -58,7 +58,7 @@ describe('AntigravityAdapter', () => {
       prompt: 'Commit and push',
       cwd: '/repo',
       sessionId: 'conv-77',
-      permissionPolicy: 'auto',
+      permissionPolicy: 'full-access',
     });
     expect(autoImplCmd.args).toEqual(
       expect.arrayContaining(['--mode', 'auto', '--dangerously-skip-permissions']),
@@ -66,6 +66,16 @@ describe('AntigravityAdapter', () => {
     expect(autoImplCmd.args).toEqual(expect.arrayContaining(['--resume', 'conv-77']));
     expect(autoImplCmd.args).not.toContain('--effort');
     expect(autoImplCmd.args[autoImplCmd.args.length - 1]).toBe('-p=');
+
+    const defaultImplCmd = adapter.buildCommand({
+      role: 'implementer',
+      model: 'gemini-4-carbon-medium',
+      effort: 'medium',
+      prompt: 'Write tests',
+      cwd: '/repo',
+    });
+    expect(defaultImplCmd.args).toEqual(expect.arrayContaining(['--mode', 'auto', '--sandbox']));
+    expect(defaultImplCmd.args).not.toContain('--dangerously-skip-permissions');
 
     const restrictedImplCmd = adapter.buildCommand({
       role: 'implementer',

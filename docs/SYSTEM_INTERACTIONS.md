@@ -40,6 +40,7 @@ sequenceDiagram
 
     User->>TUI: Approve [A]
     TUI->>Engine: approvePlan()
+    Engine->>Git: Snapshot the working tree (temporary index)
     Engine->>Impl: spawn(buildCommand) + write handoff prompt & plan to stdin
     loop Live NDJSON / JSONL
         Impl-->>Engine: NormalizedEvent (tool_use, file_change, text_delta)
@@ -50,9 +51,14 @@ sequenceDiagram
     Engine->>Store: Save run result & linked sessionId
 
     opt Review Pass enabled (/review on)
-        Engine->>Git: Capture git diff --stat & git diff
+        Engine->>Git: Diff against the snapshot (edited, staged, new, committed)
         Engine->>Planner: Resume Planner in read-only mode to review diff
-        Planner-->>TUI: Verification verdict (APPROVED or fix list)
+        Planner-->>Engine: APPROVED or CHANGES REQUIRED
+        loop Changes required (max 2 rounds)
+            Engine->>Impl: Resume Implementer with the findings
+            Engine->>Planner: Review again
+        end
+        Engine-->>TUI: completed or needs_attention
     end
 ```
 
@@ -80,7 +86,7 @@ Every plan saved to `.orchestrator/plans/<YYYYMMDD-HHmmss>-<slug>.md` contains s
 ---
 id: '20261224-021500-add-jwt-rotation'
 createdAt: '2026-12-24T02:15:00.000Z'
-planner: 'claude:opus (high)'
+planner: 'claude:claude-opus-5-6 (high)'
 status: 'approved'
 ---
 

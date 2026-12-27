@@ -8,6 +8,8 @@ export interface ExecCaptureOptions {
   cwd?: string;
   timeoutMs?: number;
   stdin?: string;
+  /** Extra environment variables for this child process only. */
+  env?: Record<string, string>;
 }
 
 export interface ExecCaptureResult {
@@ -78,6 +80,7 @@ export async function execCapture(
 
     const child = spawn(command, args, {
       cwd: options.cwd,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -118,6 +121,15 @@ export async function execCapture(
       child.stdin?.write(options.stdin, 'utf8');
     }
     child.stdin?.end();
+  });
+}
+
+/** Runs a command attached to the user's terminal (installers, official login flows, editors). */
+export async function runInteractive(command: string, args: string[]): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: 'inherit' });
+    child.on('close', (code: number | null) => resolve(code));
+    child.on('error', () => resolve(null));
   });
 }
 

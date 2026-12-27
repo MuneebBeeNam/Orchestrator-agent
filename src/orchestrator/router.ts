@@ -40,6 +40,10 @@ const MAX_COMPLEXITY_RE =
 const DEEP_QUESTION_RE =
   /\b(why\s+is|why\s+does|trace|debug|root\s+cause|compare\s+architecture|trade-?offs?|bottleneck|memory\s+leak|race\s+condition)\b/i;
 
+export function isGitOperation(task: string): boolean {
+  return GIT_OPS_RE.test(task);
+}
+
 function countStructuredItems(task: string): number {
   const lines = task.split(/\r?\n/);
   let count = 0;

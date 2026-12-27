@@ -19,7 +19,18 @@ export interface TaskRoutingDecision {
   forced: boolean;
 }
 
-export type ImplementerPermissionPolicy = 'auto' | 'accept-edits' | 'edits-only';
+/**
+ * What the Implementer may do without asking:
+ * - 'sandboxed': edit files and run commands inside the provider's own safety checks (default)
+ * - 'edits-only': edit files, with commands restricted as far as the provider supports it
+ * - 'full-access': no sandbox and no approval checks on Codex and Antigravity (opt-in)
+ */
+export type ImplementerPermissionPolicy = 'sandboxed' | 'edits-only' | 'full-access';
+
+/** Read-only roles share one native session per provider; the Implementer always has its own. */
+export type ProviderSessionKey = `${ProviderId}:${'planner' | 'implementer'}`;
+
+export type ThemeName = 'dark' | 'light' | 'ocean' | 'mono';
 
 export interface ModelDescriptor {
   provider: ProviderId;
@@ -121,6 +132,7 @@ export type OrchestrationPhase =
   | 'reviewing'
   | 'rate_limited'
   | 'completed'
+  | 'needs_attention'
   | 'failed'
   | 'cancelled';
 
@@ -147,7 +159,8 @@ export interface OrchestrationRunRecord {
   planner: SlotConfig;
   implementer: SlotConfig;
   planPath?: string;
-  outcome: 'completed' | 'failed' | 'cancelled' | 'rate_limited' | 'in_progress';
+  outcome:
+    'completed' | 'needs_attention' | 'failed' | 'cancelled' | 'rate_limited' | 'in_progress';
   summary?: string;
 }
 
@@ -156,12 +169,12 @@ export interface WorkspaceSession {
   cwd: string;
   createdAt: string;
   updatedAt: string;
-  providerSessions: Partial<Record<ProviderId, string>>;
+  providerSessions: Partial<Record<ProviderSessionKey, string>>;
   runs: OrchestrationRunRecord[];
   compactedContext?: string;
   compactedAt?: string;
   compactedCount?: number;
-  compactedDeliveredTo?: ProviderId[];
+  compactedDeliveredTo?: ProviderSessionKey[];
 }
 
 export interface ProviderTelemetry {
@@ -192,5 +205,8 @@ export interface OrchestratorConfig {
   smartRouting: boolean;
   reviewPass: boolean;
   implementerPermissionPolicy: ImplementerPermissionPolicy;
+  theme: ThemeName;
+  /** Ring the terminal bell when a longer run finishes or needs input. */
+  notifications: boolean;
   customModels: CustomModelEntry[];
 }

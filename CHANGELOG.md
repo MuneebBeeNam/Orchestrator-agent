@@ -14,5 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Plan -> Review/Approve -> Implement** orchestration engine with optional `/auto` mode and Planner verification review pass.
 - Automatic `.orchestrator/plans/*.md` artifact saving, `$EDITOR` editing, revision loop, and multi-provider session persistence.
 - 5-hour rate-limit detection with non-destructive mid-run provider swap recovery.
-- `orch doctor`, `orch models`, `orch run`, and `orch config` CLI subcommands.
+- `orch setup`, `orch doctor`, `orch models`, `orch run`, and `orch config` CLI subcommands.
+- Review loop: findings go back to the Implementer for up to two rounds, and work that is not approved ends as `needs_attention` (exit code `1` in `orch run`).
+- New terminal UI: live 5h and weekly quota bars, a progress strip, formatted Markdown and code, a scrollable plan review, and a colored diff to accept or send back when work is done (`/diff`).
+- Prompt with several lines, `@file` completion, arrow-key menus, and history that keeps your draft.
+- `/theme` (dark, light, ocean, mono) and `/notify` (terminal bell when a longer run needs you).
+- `.orchestrator/` ignores itself in git, so plans and sessions are not committed by accident.
+- `sandboxed`, `edits-only` and `full-access` Implementer permissions (`/permissions`, `orch run --permissions`).
 - Full open-source CI/CD, engineering documentation, and AI agent governance (`AGENTS.md`, `CLAUDE.md`, `.ai/RULES.md`, `.ai/MEMORY.md`).
+
+### Changed
+
+- The Implementer is sandboxed by default. Configs using the old `auto` policy move to `sandboxed`; run `/permissions full-access` to opt back in.
+- Planner and Implementer keep separate native sessions, even on the same provider. Sessions saved by earlier builds start with fresh provider contexts.
+
+### Fixed
+
+- Feed times are shown in local time instead of UTC.
+- `orch run` no longer ignores `--planner`, `--impl`, `--auto`, `--review` and `--no-smart`.
+- New messages no longer disappear after 60 feed entries.
+- Codex `edits-only` runs no longer fail on conflicting sandbox flags, and resumed Codex turns keep the right sandbox.
+- Reviews include new, staged and committed files, and leave out changes made before the run.
+- Plans cancelled at the approval gate are recorded as cancelled.
+- An invalid config file is reported and backed up instead of being overwritten.

@@ -218,6 +218,49 @@ export function buildImplementerPrompt(
   ].join('\n');
 }
 
+export function buildFixPrompt(
+  task: string,
+  planPath: string,
+  planContent: string,
+  findings: string,
+  source: 'reviewer' | 'user' = 'reviewer',
+): string {
+  const author = source === 'user' ? 'user' : 'Reviewer';
+  return [
+    source === 'user' ? '# Changes Requested By The User' : '# Review Findings To Fix',
+    '',
+    `Original Task: ${task.trim()}`,
+    `Saved Plan Artifact: ${planPath}`,
+    '',
+    `You (or another Implementer) already implemented the approved plan in this workspace. The ${author} requires changes.`,
+    '',
+    source === 'user' ? '## User Feedback' : '## Reviewer Findings',
+    findings.trim(),
+    '',
+    '## Approved Plan',
+    planContent.trim(),
+    '',
+    '## Execution Instructions',
+    '1. Inspect the current workspace first; do not restart the implementation from scratch.',
+    '2. Fix every finding. If one is wrong, leave the code as it is and explain why in your summary.',
+    '3. Re-run the verification commands and finish with a concise summary of fixes and results.',
+  ].join('\n');
+}
+
+export type ReviewVerdict = 'approved' | 'changes_required' | 'unclear';
+
+/**
+ * Reads the verdict line, allowing Markdown decoration or a short preamble before it. The verdict
+ * itself must be uppercase, so prose such as "Approved plan step 1 is done" is not an approval.
+ */
+export function parseReviewVerdict(text: string): ReviewVerdict {
+  const match = text.match(
+    /^[\s#>*_`-]*(?:[Vv]erdict[\s*_`]*:)?[\s*_`]*(APPROVED|CHANGES[\s_]+REQUIRED)\b/m,
+  );
+  if (!match?.[1]) return 'unclear';
+  return match[1] === 'APPROVED' ? 'approved' : 'changes_required';
+}
+
 export function buildReviewerPrompt(
   task: string,
   planContent: string,

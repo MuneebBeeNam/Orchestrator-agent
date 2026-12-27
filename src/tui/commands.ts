@@ -2,43 +2,48 @@ export interface SlashCommandDef {
   name: string;
   usage: string;
   description: string;
+  /** The command does nothing useful without arguments. */
+  needsArgs?: boolean;
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     name: '/models',
     usage: '/models',
-    description: 'Open unified model & effort picker across Claude, Codex, and Antigravity',
+    description: 'Choose the Planner and Implementer models and effort',
   },
   {
     name: '/effort',
-    usage: '/effort [planner|impl] <auto|none|low|medium|high|xhigh|max>',
-    description: 'Set auto or manual reasoning effort for Planner or Implementer',
+    usage: '/effort [planner|impl] <level>',
+    description: 'Set reasoning effort (auto, none, low, medium, high, xhigh, max)',
   },
   {
     name: '/compact',
     usage: '/compact [--fast] [focus]',
-    description: 'Summarize session context and reset provider sessions to save tokens',
+    description: 'Summarize the session and start fresh contexts to save tokens',
   },
   {
     name: '/plan',
     usage: '/plan <task>',
-    description: 'Force full Planner -> Approval -> Implementer orchestration for this task',
+    description: 'Plan this task first, then approve and implement',
+    needsArgs: true,
   },
   {
     name: '/direct',
     usage: '/direct <task>',
-    description: 'Run a single-turn direct Implementer execution without planning',
+    description: 'Let the Implementer do this right away, without a plan',
+    needsArgs: true,
   },
   {
     name: '/ask',
     usage: '/ask <question>',
-    description: 'Ask a read-only question directly without planning or editing files',
+    description: 'Ask a read-only question',
+    needsArgs: true,
   },
   {
     name: '/smart',
     usage: '/smart [on|off]',
-    description: 'Toggle smart routing (skip planning for simple questions & git/CLI ops)',
+    description: 'Toggle skipping the plan for simple questions and git/CLI tasks',
   },
   {
     name: '/swap',
@@ -47,23 +52,38 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     name: '/mode',
-    usage: '/mode [gated|auto|plan-only|direct]',
-    description: 'Switch orchestration gating mode',
+    usage: '/mode [name]',
+    description: 'Choose when to ask for approval: gated, auto, plan-only, direct',
   },
   {
     name: '/permissions',
-    usage: '/permissions [auto|edits-only]',
-    description: 'Set Implementer tool permission policy (auto allows shell/git commands)',
+    usage: '/permissions [policy]',
+    description: 'Choose what the Implementer may do without asking',
   },
   {
     name: '/review',
     usage: '/review [on|off]',
-    description: 'Toggle post-implementation Planner diff verification pass',
+    description: 'Toggle the review and fix loop after implementation',
+  },
+  {
+    name: '/diff',
+    usage: '/diff',
+    description: 'Show what the last task changed',
+  },
+  {
+    name: '/theme',
+    usage: '/theme [name]',
+    description: 'Choose colors: dark, light, ocean, mono',
+  },
+  {
+    name: '/notify',
+    usage: '/notify [on|off]',
+    description: 'Toggle the terminal bell when a longer run needs you',
   },
   {
     name: '/usage',
     usage: '/usage',
-    description: 'Show live 5h/weekly quotas across Claude, Codex, and Antigravity',
+    description: 'Show live 5h and weekly quotas',
   },
   {
     name: '/connect',
@@ -73,7 +93,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
     name: '/sessions',
     usage: '/sessions',
-    description: 'View linked multi-provider sessions in this workspace',
+    description: 'List saved sessions in this workspace',
   },
   {
     name: '/plans',

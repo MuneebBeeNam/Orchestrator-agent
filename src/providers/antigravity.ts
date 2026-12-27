@@ -423,8 +423,7 @@ export class AntigravityAdapter implements ProviderAdapter {
 
   buildCommand(req: ProviderRunRequest): BuiltCommand {
     const isReadOnly = req.role === 'planner' || req.role === 'reviewer';
-    const isRestrictedImpl =
-      req.permissionPolicy === 'accept-edits' || req.permissionPolicy === 'edits-only';
+    const isRestrictedImpl = req.permissionPolicy === 'edits-only';
     const mode = isReadOnly ? 'plan' : isRestrictedImpl ? 'accept-edits' : 'auto';
 
     const args: string[] = [
@@ -444,11 +443,13 @@ export class AntigravityAdapter implements ProviderAdapter {
 
     args.push('--mode', mode);
 
-    // In non-interactive print mode (-p=), interactive approval prompts do not exist,
-    // so agy auto-denies non-sandboxed shell/git commands unless auto-approved.
+    // In non-interactive print mode (-p=) there are no approval prompts, so agy denies shell
+    // commands unless they run in its sandbox or every permission check is skipped (opt-in).
     // Planner & Reviewer roles ALWAYS remain strictly read-only (--mode plan).
     if (!isReadOnly && !isRestrictedImpl) {
-      args.push('--dangerously-skip-permissions');
+      args.push(
+        req.permissionPolicy === 'full-access' ? '--dangerously-skip-permissions' : '--sandbox',
+      );
     }
 
     if (req.sessionId) {

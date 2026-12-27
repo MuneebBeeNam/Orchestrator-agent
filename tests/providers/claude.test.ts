@@ -40,7 +40,7 @@ describe('ClaudeAdapter', () => {
       prompt: 'Implement step 1',
       cwd: '/repo',
       sessionId: 'sess-abc',
-      permissionPolicy: 'accept-edits',
+      permissionPolicy: 'edits-only',
     });
 
     expect(built.args).toEqual(expect.arrayContaining(['--permission-mode', 'acceptEdits']));

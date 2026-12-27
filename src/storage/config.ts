@@ -8,7 +8,11 @@ const providerIdSchema = z.enum(['claude', 'codex', 'antigravity']);
 const effortLevelSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const effortSettingSchema = z.enum(['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const executionModeSchema = z.enum(['gated', 'auto', 'plan-only', 'direct']);
-const permissionPolicySchema = z.enum(['auto', 'accept-edits', 'edits-only']);
+// 'auto' and 'accept-edits' are pre-release names. 'auto' was the default rather than a choice, so
+// neither one counts as opting in to full access.
+const permissionPolicySchema = z
+  .enum(['sandboxed', 'edits-only', 'full-access', 'auto', 'accept-edits'])
+  .transform((policy) => (policy === 'auto' || policy === 'accept-edits' ? 'sandboxed' : policy));
 
 const slotConfigSchema = z.object({
   provider: providerIdSchema,
@@ -31,7 +35,9 @@ export const orchestratorConfigSchema = z.object({
   mode: executionModeSchema.default('gated'),
   smartRouting: z.boolean().default(true),
   reviewPass: z.boolean().default(false),
-  implementerPermissionPolicy: permissionPolicySchema.default('auto'),
+  implementerPermissionPolicy: permissionPolicySchema.default('sandboxed'),
+  theme: z.enum(['dark', 'light', 'ocean', 'mono']).default('dark'),
+  notifications: z.boolean().default(true),
   customModels: z.array(customModelSchema).default([]),
 });
 
@@ -78,7 +84,9 @@ export function getDefaultConfig(): OrchestratorConfig {
     mode: 'gated',
     smartRouting: true,
     reviewPass: false,
-    implementerPermissionPolicy: 'auto',
+    implementerPermissionPolicy: 'sandboxed',
+    theme: 'dark',
+    notifications: true,
     customModels: [],
   };
 }
@@ -91,42 +99,59 @@ export function getConfigPath(homeDir: string = os.homedir()): string {
   return path.join(getConfigDir(homeDir), 'config.json');
 }
 
-export async function loadConfig(configPath: string = getConfigPath()): Promise<{
+export interface LoadedConfig {
   config: OrchestratorConfig;
   existed: boolean;
-}> {
+  /** Why the saved file could not be used. `config` then holds defaults; the file is untouched. */
+  issue?: string;
+}
+
+function describeConfigError(err: unknown): string {
+  if (err instanceof z.ZodError) {
+    return err.issues.map((i) => `${i.path.join('.') || 'config'}: ${i.message}`).join('; ');
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+export async function loadConfig(configPath: string = getConfigPath()): Promise<LoadedConfig> {
   try {
     const raw = await fs.readFile(configPath, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    const validated = orchestratorConfigSchema.safeParse(parsed);
-    if (validated.success) {
-      const normalized: OrchestratorConfig = {
-        ...validated.data,
-        planner: normalizeSlotConfig(validated.data.planner),
-        implementer: normalizeSlotConfig(validated.data.implementer),
-        // v0.1 defaulted to 'accept-edits' before /permissions existed; in headless print
-        // mode that blocks shell/git commands, so upgrade legacy 'accept-edits' to 'auto'
-        // while preserving explicit 'edits-only'.
-        implementerPermissionPolicy:
-          validated.data.implementerPermissionPolicy === 'accept-edits'
-            ? 'auto'
-            : validated.data.implementerPermissionPolicy,
-      };
-      return { config: normalized, existed: true };
+    // Windows editors and PowerShell may add a byte order mark, which JSON.parse rejects.
+    const parsed = orchestratorConfigSchema.parse(JSON.parse(raw.replace(/^\uFEFF/, '')));
+    return {
+      config: {
+        ...parsed,
+        planner: normalizeSlotConfig(parsed.planner),
+        implementer: normalizeSlotConfig(parsed.implementer),
+      },
+      existed: true,
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { config: getDefaultConfig(), existed: false };
     }
-    return { config: getDefaultConfig(), existed: false };
-  } catch {
-    return { config: getDefaultConfig(), existed: false };
+    return { config: getDefaultConfig(), existed: true, issue: describeConfigError(err) };
   }
 }
 
+/** Saves the config. An existing file that cannot be read as valid config is backed up first. */
 export async function saveConfig(
   config: OrchestratorConfig,
   configPath: string = getConfigPath(),
-): Promise<void> {
+): Promise<{ backupPath?: string }> {
   const validated = orchestratorConfigSchema.parse(config);
   await fs.mkdir(path.dirname(configPath), { recursive: true });
+
+  let backupPath: string | undefined;
+  if ((await loadConfig(configPath)).issue) {
+    const { dir, name, ext } = path.parse(configPath);
+    backupPath = path.join(dir, `${name}.invalid-${Date.now()}${ext}`);
+    // Let a failed backup abort the save: never replace settings that were not preserved.
+    await fs.copyFile(configPath, backupPath);
+  }
+
   await fs.writeFile(configPath, `${JSON.stringify(validated, null, 2)}\n`, 'utf8');
+  return { backupPath };
 }
 
 /**

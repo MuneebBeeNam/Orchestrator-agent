@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import { findModelDescriptor } from '../providers/catalog.js';
 import type { ProviderRegistry } from '../providers/registry.js';
-import { execCapture } from '../providers/process.js';
 import {
   applySessionCompaction,
   attachProviderSessionId,
+  listSessionProviders,
   markCompactionDelivered,
+  providerSessionKey,
   reloadPlanArtifact,
   saveCompactionArtifact,
   savePlanArtifact,
@@ -30,6 +31,13 @@ import type {
   WorkspaceSession,
 } from '../types.js';
 import {
+  createWorkTreeTracker,
+  listWorkspaceFiles,
+  readGitContext,
+  type GitContextProvider,
+  type WorkTreeTracker,
+} from './git.js';
+import {
   COMPACT_SYSTEM_PROMPT,
   DIRECT_SYSTEM_PROMPT,
   IMPLEMENTER_SYSTEM_PROMPT,
@@ -40,14 +48,16 @@ import {
   buildCompactionPrompt,
   buildDeterministicCompaction,
   buildDirectPrompt,
+  buildFixPrompt,
   buildImplementerPrompt,
   buildPlannerPrompt,
   buildReviewerPrompt,
   buildRevisionPrompt,
+  parseReviewVerdict,
   wrapPromptWithCompactedContext,
 } from './prompts.js';
 import { QuotaTracker } from './quota.js';
-import { resolveEffectiveEffort, resolveTaskRoute } from './router.js';
+import { isGitOperation, resolveEffectiveEffort, resolveTaskRoute } from './router.js';
 
 export interface FeedEntry {
   id: string;
@@ -59,6 +69,8 @@ export interface FeedEntry {
   thinking?: string;
   tools: Array<{ tool: string; summary: string; ok?: boolean }>;
   streaming?: boolean;
+  /** Set when the full text is shown elsewhere, so the feed needs only the beginning. */
+  preview?: boolean;
 }
 
 export interface RateLimitState {
@@ -78,6 +90,8 @@ export interface CompactionResult {
 
 export interface OrchestrationSnapshot {
   phase: OrchestrationPhase;
+  /** The agent step that is running, or that a stopped run was in. */
+  step: PendingStep | null;
   config: OrchestratorConfig;
   session: WorkspaceSession;
   activeTask: string | null;
@@ -96,37 +110,24 @@ export interface OrchestrationSnapshot {
   lastImplementerSummary: string | null;
 }
 
-export type GitContextProvider = () => Promise<{
-  branch?: string;
-  status?: string;
-  diff?: string;
-}>;
+export type PendingStep =
+  'answer' | 'planning' | 'revising' | 'implementing' | 'reviewing' | 'fixing' | 'direct';
 
-type PendingStep = 'answer' | 'planning' | 'revising' | 'implementing' | 'reviewing' | 'direct';
+const ROUTE_LABEL: Record<TaskRoute, string> = {
+  answer: 'quick answer',
+  direct: 'done without a plan',
+  orchestrate: 'planned first',
+};
 
-async function defaultGitContext(cwd: string): Promise<{
-  branch?: string;
-  status?: string;
-  diff?: string;
-}> {
-  const [branchRes, statusRes, diffRes] = await Promise.all([
-    execCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeoutMs: 3000 }),
-    execCapture('git', ['status', '--short'], { cwd, timeoutMs: 3000 }),
-    execCapture('git', ['diff'], { cwd, timeoutMs: 4000 }),
-  ]);
-
-  return {
-    branch: branchRes.exitCode === 0 ? branchRes.stdout.trim() || undefined : undefined,
-    status: statusRes.exitCode === 0 ? statusRes.stdout.trim() : undefined,
-    diff: diffRes.exitCode === 0 ? diffRes.stdout : undefined,
-  };
-}
+/** How many times the Implementer may address review findings before the user takes over. */
+const MAX_FIX_ROUNDS = 2;
 
 export class OrchestrationEngine {
   private readonly cwd: string;
   private readonly registry: Pick<ProviderRegistry, 'getAdapter'>;
   private readonly quota: QuotaTracker;
   private readonly gitContext: GitContextProvider;
+  private readonly workTree: WorkTreeTracker;
   private readonly listeners = new Set<(snapshot: OrchestrationSnapshot) => void>();
 
   private config: OrchestratorConfig;
@@ -142,6 +143,10 @@ export class OrchestrationEngine {
   private activeRunId: string | null = null;
   private pendingStep: PendingStep | null = null;
   private pendingRevisionFeedback: string | null = null;
+  private workTreeBaseline: string | undefined;
+  private reviewFindings: string | null = null;
+  private fixRound = 0;
+  private fixRequestedByUser = false;
   private rateLimitInfo: RateLimitState | null = null;
   private feed: FeedEntry[] = [];
   private feedEpoch = 0;
@@ -159,6 +164,7 @@ export class OrchestrationEngine {
     models?: ModelDescriptor[];
     quota?: QuotaTracker;
     gitContext?: GitContextProvider;
+    workTree?: WorkTreeTracker;
   }) {
     this.cwd = options.cwd;
     this.registry = options.registry;
@@ -166,12 +172,14 @@ export class OrchestrationEngine {
     this.session = structuredClone(options.session);
     this.models = options.models ? [...options.models] : [];
     this.quota = options.quota ?? new QuotaTracker();
-    this.gitContext = options.gitContext ?? (() => defaultGitContext(this.cwd));
+    this.gitContext = options.gitContext ?? (() => readGitContext(this.cwd));
+    this.workTree = options.workTree ?? createWorkTreeTracker(this.cwd);
   }
 
   getSnapshot(): OrchestrationSnapshot {
     return {
       phase: this.phase,
+      step: this.pendingStep,
       config: structuredClone(this.config),
       session: structuredClone(this.session),
       activeTask: this.activeTask,
@@ -360,6 +368,7 @@ export class OrchestrationEngine {
     routeNote?: string;
     overrideEffort?: EffortLevel;
     skipCompactedContext?: boolean;
+    preview?: boolean;
   }): Promise<ProviderRunResult> {
     const adapter = this.registry.getAdapter(params.slot.provider);
     const resolved = this.resolveTurnEffort(params.slot, params.role, params.overrideEffort);
@@ -372,20 +381,20 @@ export class OrchestrationEngine {
     this.rateLimitInfo = null;
     this.abortController = new AbortController();
 
+    const sessionKey = providerSessionKey(params.slot.provider, params.role);
     const needsCompactedCarryover =
       !params.skipCompactedContext &&
       Boolean(this.session.compactedContext) &&
-      !(this.session.compactedDeliveredTo ?? []).includes(params.slot.provider);
+      !(this.session.compactedDeliveredTo ?? []).includes(sessionKey);
 
     const effectivePrompt =
       needsCompactedCarryover && this.session.compactedContext
         ? wrapPromptWithCompactedContext(params.prompt, this.session.compactedContext)
         : params.prompt;
 
-    const effortBadge = resolved.auto ? `${resolved.effort} · auto` : resolved.effort;
     const subtitleParts = [
-      `${params.slot.provider}:${params.slot.model}`,
-      `effort: ${effortBadge}`,
+      params.slot.model,
+      `${resolved.effort} effort${resolved.auto ? ' (auto)' : ''}`,
       ...(params.routeNote ? [params.routeNote] : []),
     ];
 
@@ -396,12 +405,13 @@ export class OrchestrationEngine {
       text: '',
       tools: [],
       streaming: true,
+      preview: params.preview,
     });
 
     const onEvent = (event: NormalizedEvent): void => {
       switch (event.type) {
         case 'session_init': {
-          this.session = attachProviderSessionId(this.session, event.provider, event.sessionId);
+          this.session = attachProviderSessionId(this.session, sessionKey, event.sessionId);
           void saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
           break;
         }
@@ -472,10 +482,10 @@ export class OrchestrationEngine {
 
     this.quota.recordRun(result);
     if (result.sessionId && !params.skipCompactedContext) {
-      this.session = attachProviderSessionId(this.session, result.provider, result.sessionId);
+      this.session = attachProviderSessionId(this.session, sessionKey, result.sessionId);
     }
     if (needsCompactedCarryover && !result.error && !result.rateLimited) {
-      this.session = markCompactionDelivered(this.session, params.slot.provider);
+      this.session = markCompactionDelivered(this.session, sessionKey);
     }
     if ((result.sessionId && !params.skipCompactedContext) || needsCompactedCarryover) {
       await saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
@@ -485,6 +495,82 @@ export class OrchestrationEngine {
     this.abortController = null;
     this.emit();
     return result;
+  }
+
+  private resumableSession(slot: SlotConfig, role: AgentRole): string | undefined {
+    return this.session.providerSessions[providerSessionKey(slot.provider, role)];
+  }
+
+  /**
+   * Runs git work between agent turns as part of the task, so it can be aborted and no other task
+   * can start meanwhile. Returns false if the user aborted.
+   */
+  private async runBetweenTurns(work: () => Promise<void>): Promise<boolean> {
+    const controller = new AbortController();
+    const runId = this.activeRunId;
+    this.abortController = controller;
+    this.isRunning = true;
+    this.emit();
+    // Snapshots only improve the review; a git failure must not stop the task.
+    await work().catch(() => undefined);
+    if (controller.signal.aborted) {
+      // After an abort the user may already have started another task; leave its record alone.
+      if (this.activeRunId === runId) {
+        await this.recordRunOutcome('cancelled', 'Cancelled by user');
+      }
+      return false;
+    }
+    this.isRunning = false;
+    this.abortController = null;
+    return true;
+  }
+
+  private captureBaseline(): Promise<boolean> {
+    return this.runBetweenTurns(async () => {
+      this.workTreeBaseline = await this.workTree.capture();
+    });
+  }
+
+  /** Everything the last task changed in the workspace, or undefined if that is unknown. */
+  async getRunDiff(): Promise<string | undefined> {
+    if (!this.workTreeBaseline) return undefined;
+    return this.workTree.diffSince(this.workTreeBaseline).catch(() => undefined);
+  }
+
+  listFiles(): Promise<string[]> {
+    return listWorkspaceFiles(this.cwd).catch(() => []);
+  }
+
+  canRequestChanges(): boolean {
+    return (
+      !this.isRunning &&
+      this.activePlan?.status === 'implemented' &&
+      (this.phase === 'completed' || this.phase === 'needs_attention')
+    );
+  }
+
+  /** Sends the user's own feedback on a finished implementation back to the Implementer. */
+  async requestChanges(feedback: string): Promise<void> {
+    const trimmed = feedback.trim();
+    if (!trimmed || !this.canRequestChanges()) return;
+    this.appendFeed({ kind: 'user', title: 'Changes Requested', text: trimmed, tools: [] });
+    this.reviewFindings = trimmed;
+    this.fixRequestedByUser = true;
+    this.fixRound = 0;
+    await this.runFixStep();
+  }
+
+  private async finishRun(
+    outcome: 'completed' | 'needs_attention',
+    summary: string,
+  ): Promise<void> {
+    this.phase = outcome;
+    this.activeRole = null;
+    this.activeSlot = null;
+    this.activeResolvedEffort = null;
+    this.pendingStep = null;
+    await this.recordRunOutcome(outcome, summary.slice(0, 240));
+    this.emit();
   }
 
   private async handleTurnFailure(
@@ -553,12 +639,16 @@ export class OrchestrationEngine {
     this.lastImplementerSummary = null;
     this.lastError = null;
     this.rateLimitInfo = null;
+    this.workTreeBaseline = undefined;
+    this.reviewFindings = null;
+    this.fixRound = 0;
+    this.fixRequestedByUser = false;
     this.activeRunId = `run-${crypto.randomBytes(4).toString('hex')}`;
 
     this.appendFeed({
       kind: 'user',
       title: 'Task',
-      subtitle: `route: ${decision.route} (${decision.reason})`,
+      subtitle: `${ROUTE_LABEL[decision.route]} (${decision.reason})`,
       text: trimmed,
       tools: [],
     });
@@ -613,10 +703,9 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: QA_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'planner'),
       feedKind: 'planner',
       title: 'Quick Answer',
-      routeNote: this.activeRouting?.reason ?? 'read-only question',
     });
 
     if (await this.handleTurnFailure(result, 'planner', 'answer')) {
@@ -641,6 +730,18 @@ export class OrchestrationEngine {
 
     const git = await this.gitContext().catch(() => ({}));
     const slot = this.config.implementer;
+    if (
+      isGitOperation(this.activeTask) &&
+      slot.provider !== 'claude' &&
+      this.config.implementerPermissionPolicy !== 'full-access'
+    ) {
+      this.pushSystemMessage(
+        'Sandboxed Git',
+        `The ${slot.provider} sandbox can block git commits and pushes. If that happens, use a Claude Implementer or opt in with /permissions full-access.`,
+      );
+    }
+    if (!this.workTreeBaseline && !(await this.captureBaseline())) return;
+
     const prompt = buildDirectPrompt(this.activeTask, git, this.getRecentActivityLines(4));
 
     const result = await this.executeProviderTurn({
@@ -648,10 +749,9 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: DIRECT_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'implementer'),
       feedKind: 'implementer',
       title: 'Direct Run',
-      routeNote: this.activeRouting?.reason ?? 'direct task',
     });
 
     if (await this.handleTurnFailure(result, 'implementer', 'direct')) {
@@ -683,10 +783,10 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: PLANNER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'planner'),
       feedKind: 'planner',
       title: 'Planner',
-      routeNote: this.activeRouting ? `plan · ${this.activeRouting.complexity}` : undefined,
+      preview: this.config.mode !== 'plan-only',
     });
 
     if (await this.handleTurnFailure(result, 'planner', 'planning')) {
@@ -729,8 +829,7 @@ export class OrchestrationEngine {
     this.appendFeed({
       kind: 'gate',
       title: 'Plan Ready for Review',
-      subtitle: this.activePlan.filePath,
-      text: `Saved plan to ${this.activePlan.filePath}. Press [a] Approve, [r] Revise, [e] Edit, [m] Change Implementer, or [x] Cancel.`,
+      text: `Saved to ${this.activePlan.filePath}`,
       tools: [],
     });
   }
@@ -757,9 +856,10 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: PLANNER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'planner'),
       feedKind: 'planner',
       title: 'Planner (Revision)',
+      preview: true,
     });
 
     if (await this.handleTurnFailure(result, 'planner', 'revising')) {
@@ -783,8 +883,7 @@ export class OrchestrationEngine {
     this.appendFeed({
       kind: 'gate',
       title: 'Revised Plan Ready for Review',
-      subtitle: this.activePlan.filePath,
-      text: `Updated ${this.activePlan.filePath}. Press [a] Approve, [r] Revise, [e] Edit, [m] Change Implementer, or [x] Cancel.`,
+      text: `Saved to ${this.activePlan.filePath}`,
       tools: [],
     });
   }
@@ -807,6 +906,7 @@ export class OrchestrationEngine {
       status: 'approved',
     });
 
+    if (!(await this.captureBaseline())) return;
     await this.runImplementingStep();
   }
 
@@ -829,7 +929,7 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: IMPLEMENTER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'implementer'),
       feedKind: 'implementer',
       title: 'Implementer',
     });
@@ -868,12 +968,18 @@ export class OrchestrationEngine {
     this.pendingStep = 'reviewing';
     this.emit();
 
-    const git = await this.gitContext().catch(() => ({ diff: '' }));
+    let diff: string | undefined;
+    const ready = await this.runBetweenTurns(async () => {
+      if (this.workTreeBaseline) diff = await this.workTree.diffSince(this.workTreeBaseline);
+      diff ??= (await this.gitContext()).diff;
+    });
+    if (!ready) return;
+
     const slot = this.config.planner;
     const prompt = buildReviewerPrompt(
       this.activeTask,
       this.activePlan.content,
-      git.diff ?? '',
+      diff ?? '',
       this.lastImplementerSummary ?? '',
     );
 
@@ -882,7 +988,7 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: REVIEWER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'reviewer'),
       feedKind: 'reviewer',
       title: 'Planner Verification Review',
     });
@@ -891,13 +997,69 @@ export class OrchestrationEngine {
       return;
     }
 
-    this.phase = 'completed';
-    this.activeRole = null;
-    this.activeSlot = null;
-    this.activeResolvedEffort = null;
-    this.pendingStep = null;
-    await this.recordRunOutcome('completed', result.text.slice(0, 240));
+    const verdict = parseReviewVerdict(result.text);
+    if (verdict === 'approved') {
+      await this.finishRun('completed', result.text);
+      return;
+    }
+
+    if (verdict === 'changes_required' && this.fixRound < MAX_FIX_ROUNDS) {
+      this.reviewFindings = result.text;
+      this.fixRequestedByUser = false;
+      this.fixRound += 1;
+      await this.runFixStep();
+      return;
+    }
+
+    this.appendFeed({
+      kind: 'error',
+      title: 'Review Not Approved',
+      text:
+        verdict === 'unclear'
+          ? 'The reviewer gave no clear APPROVED or CHANGES REQUIRED verdict. Read its report above before relying on these changes.'
+          : `The reviewer still requires changes after ${MAX_FIX_ROUNDS} fix rounds. Its open findings are above.`,
+      tools: [],
+    });
+    await this.finishRun('needs_attention', result.text);
+  }
+
+  private async runFixStep(): Promise<void> {
+    if (!this.activePlan || !this.activeTask || !this.reviewFindings) return;
+
+    this.phase = 'implementing';
+    this.pendingStep = 'fixing';
     this.emit();
+
+    const slot = this.config.implementer;
+    const result = await this.executeProviderTurn({
+      role: 'implementer',
+      slot,
+      prompt: buildFixPrompt(
+        this.activeTask,
+        this.activePlan.filePath,
+        this.activePlan.content,
+        this.reviewFindings,
+        this.fixRequestedByUser ? 'user' : 'reviewer',
+      ),
+      systemPrompt: IMPLEMENTER_SYSTEM_PROMPT,
+      resumeSessionId: this.resumableSession(slot, 'implementer'),
+      feedKind: 'implementer',
+      title: this.fixRequestedByUser ? 'Implementer (Your Changes)' : 'Implementer (Review Fixes)',
+      routeNote: this.fixRequestedByUser
+        ? undefined
+        : `fix round ${this.fixRound}/${MAX_FIX_ROUNDS}`,
+    });
+
+    if (await this.handleTurnFailure(result, 'implementer', 'fixing')) {
+      return;
+    }
+
+    this.lastImplementerSummary = result.text;
+    if (this.fixRequestedByUser && !this.config.reviewPass) {
+      await this.finishRun('completed', result.text);
+      return;
+    }
+    await this.runReviewPass();
   }
 
   async compactSession(options?: {
@@ -906,7 +1068,7 @@ export class OrchestrationEngine {
   }): Promise<CompactionResult | null> {
     if (this.isRunning) return null;
 
-    const clearedProviders = Object.keys(this.session.providerSessions) as ProviderId[];
+    const clearedProviders = listSessionProviders(this.session);
     const turnsCompacted = this.feed.length;
     const git: { branch?: string; status?: string; diff?: string } = await this.gitContext().catch(
       () => ({}),
@@ -1039,6 +1201,8 @@ export class OrchestrationEngine {
         status: 'cancelled',
       });
     }
+    // Must run before the active task is cleared, or there is nothing left to record.
+    await this.recordRunOutcome('cancelled', 'Plan cancelled at approval gate');
     this.phase = 'idle';
     this.activePlan = null;
     this.activeTask = null;
@@ -1046,7 +1210,6 @@ export class OrchestrationEngine {
     this.activeResolvedEffort = null;
     this.pendingStep = null;
     this.rateLimitInfo = null;
-    await this.recordRunOutcome('cancelled', 'Plan cancelled at approval gate');
     this.pushSystemMessage(
       'Plan Cancelled',
       'Returned to idle without spending Implementer quota.',
@@ -1085,6 +1248,9 @@ export class OrchestrationEngine {
         break;
       case 'reviewing':
         await this.runReviewPass();
+        break;
+      case 'fixing':
+        await this.runFixStep();
         break;
       case 'direct':
         await this.runDirectStep();

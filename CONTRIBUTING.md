@@ -30,7 +30,7 @@ npm run check
 
 Please read [docs/BRANCHING_AND_RELEASES.md](docs/BRANCHING_AND_RELEASES.md). In short:
 
-1. Branch from `main` using `feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `refactor/<slug>`, or `chore/<slug>`.
+1. Branch from `master` using `feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `refactor/<slug>`, or `chore/<slug>`.
 2. Use **Conventional Commits** (`feat(providers): add gemini cli adapter`, `fix(tui): handle resize`).
 3. Keep `npm run check` green before opening a pull request.
 

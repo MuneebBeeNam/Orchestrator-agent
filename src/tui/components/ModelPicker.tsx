@@ -7,6 +7,8 @@ import type {
   ProviderStatus,
   SlotConfig,
 } from '../../types.js';
+import { useTheme } from '../theme.js';
+import { KeyHints } from './KeyHints.js';
 
 interface ModelPickerProps {
   models: ModelDescriptor[];
@@ -21,10 +23,10 @@ interface ModelPickerProps {
 
 type ProviderFilter = 'all' | ProviderId;
 
-const PROVIDER_BADGE: Record<ProviderId, { label: string; color: string }> = {
-  claude: { label: 'Claude', color: 'magenta' },
-  codex: { label: 'Codex', color: 'green' },
-  antigravity: { label: 'Agy', color: 'blue' },
+const PROVIDER_LABEL: Record<ProviderId, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
 };
 
 const FILTER_TABS: Array<{ key: string; id: ProviderFilter; label: string }> = [
@@ -44,6 +46,7 @@ export function ModelPicker({
   onApply,
   onClose,
 }: ModelPickerProps): React.ReactElement {
+  const theme = useTheme();
   const [targetRole, setTargetRole] = useState<'planner' | 'implementer'>(initialRole);
   const [filter, setFilter] = useState<ProviderFilter>('all');
   const currentSlot = targetRole === 'planner' ? planner : implementer;
@@ -92,7 +95,7 @@ export function ModelPicker({
     return map;
   }, [statuses]);
 
-  const viewportSize = Math.max(5, Math.min(12, terminalRows - 14));
+  const viewportSize = Math.max(5, Math.min(12, terminalRows - 16));
   const half = Math.floor(viewportSize / 2);
   const maxStart = Math.max(0, filteredModels.length - viewportSize);
   const windowStart = Math.max(0, Math.min(safeIdx - half, maxStart));
@@ -178,112 +181,122 @@ export function ModelPicker({
     }
   });
 
-  const rangeEnd = windowStart + visibleSlice.length;
+  const roles = [
+    { id: 'planner' as const, label: 'Planner', slot: planner, color: theme.planner },
+    {
+      id: 'implementer' as const,
+      label: 'Implementer',
+      slot: implementer,
+      color: theme.implementer,
+    },
+  ];
+  const labelWidth = Math.max(0, ...models.map((m) => m.label.length));
+  const roleColor = targetRole === 'planner' ? theme.planner : theme.implementer;
 
   return (
-    <Box
-      flexDirection="column"
-      width="100%"
-      borderStyle="round"
-      borderColor="magenta"
-      paddingX={1}
-      marginBottom={0}
-    >
-      <Box justifyContent="space-between">
-        <Text bold color="magenta">
-          Model &amp; Effort Picker{' '}
-          <Text dimColor>
-            (
-            {filteredModels.length > 0
-              ? `${windowStart + 1}–${rangeEnd} of ${filteredModels.length}`
-              : '0'}
-            )
-          </Text>
-        </Text>
-        <Text dimColor>Tab: role · 1–4: provider · ↑/↓: select · ←/→: effort · Enter · Esc</Text>
-      </Box>
-
-      <Box gap={2}>
-        <Text bold={targetRole === 'planner'} color={targetRole === 'planner' ? 'magenta' : 'gray'}>
-          {targetRole === 'planner' ? '▸ ' : '  '}PLANNER ({planner.provider}:{planner.model} [
-          {planner.effort}])
-        </Text>
-        <Text
-          bold={targetRole === 'implementer'}
-          color={targetRole === 'implementer' ? 'green' : 'gray'}
-        >
-          {targetRole === 'implementer' ? '▸ ' : '  '}IMPL ({implementer.provider}:
-          {implementer.model} [{implementer.effort}])
-        </Text>
-      </Box>
-
-      <Box gap={1} marginTop={0}>
-        {FILTER_TABS.map((tab) => {
-          const active = filter === tab.id;
-          return (
-            <Text
-              key={tab.id}
-              bold={active}
-              color={active ? 'black' : 'gray'}
-              backgroundColor={active ? 'cyan' : undefined}
-            >
-              {` [${tab.key}] ${tab.label} (${countsByFilter[tab.id]}) `}
+    <Box flexDirection="column" borderStyle="round" borderColor={roleColor} paddingX={1}>
+      {roles.map((role) => {
+        const active = role.id === targetRole;
+        return (
+          <Text key={role.id} wrap="truncate-end">
+            <Text color={role.color}>{active ? '❯ ' : '  '}</Text>
+            <Text bold={active} dimColor={!active} color={active ? role.color : undefined}>
+              {role.label.padEnd(11)}
+            </Text>{' '}
+            <Text dimColor={!active}>
+              {role.slot.model} ({role.slot.effort})
             </Text>
-          );
-        })}
+          </Text>
+        );
+      })}
+
+      <Box marginTop={1}>
+        <Text wrap="truncate-end">
+          {FILTER_TABS.map((tab) => (
+            <Text key={tab.id}>
+              <Text
+                bold={filter === tab.id}
+                inverse={filter === tab.id}
+                dimColor={filter !== tab.id}
+              >
+                {` ${tab.key} ${tab.label} `}
+              </Text>{' '}
+              <Text dimColor>{countsByFilter[tab.id]}</Text>{' '}
+            </Text>
+          ))}
+        </Text>
       </Box>
 
       <Box flexDirection="column" marginTop={1}>
-        {hiddenAbove > 0 && <Text dimColor> ▲ {hiddenAbove} more above (press ↑ or 1–4)</Text>}
+        <Text dimColor>{hiddenAbove > 0 ? `  ▲ ${hiddenAbove} more` : ' '}</Text>
         {visibleSlice.map((m, offset) => {
-          const idx = windowStart + offset;
-          const isSelected = idx === safeIdx;
+          const isSelected = windowStart + offset === safeIdx;
           const st = statusMap.get(m.provider);
-          const connected = Boolean(st?.installed && st?.authenticated);
-          const isPlanner = planner.provider === m.provider && planner.model === m.id;
-          const isImpl = implementer.provider === m.provider && implementer.model === m.id;
-          const badges = [isPlanner ? '[PLANNER]' : '', isImpl ? '[IMPL]' : '']
-            .filter(Boolean)
-            .join(' ');
-          const pill = PROVIDER_BADGE[m.provider];
-
+          const connected = Boolean(st?.installed && st.authenticated);
+          const usedBy = roles.filter(
+            (r) => r.slot.provider === m.provider && r.slot.model === m.id,
+          );
           return (
-            <Box key={`${m.provider}:${m.id}`} justifyContent="space-between">
-              <Text color={isSelected ? 'cyan' : connected ? 'white' : 'gray'} bold={isSelected}>
-                {isSelected ? '❯ ' : '  '}
-                <Text color={pill.color}>[{pill.label}]</Text> {m.label}{' '}
-                <Text dimColor>({m.id})</Text>{' '}
-                {badges ? <Text color="yellow">{badges}</Text> : null}
-              </Text>
-              <Text color={connected ? 'green' : 'gray'}>
-                {connected ? '● ready' : st?.installed ? '○ login' : '○ missing'}
-              </Text>
-            </Box>
+            <Text key={`${m.provider}:${m.id}`} wrap="truncate-end">
+              <Text color={roleColor}>{isSelected ? '❯ ' : '  '}</Text>
+              <Text dimColor>{PROVIDER_LABEL[m.provider].padEnd(11)}</Text>{' '}
+              <Text
+                bold={isSelected}
+                color={isSelected ? roleColor : undefined}
+                dimColor={!connected}
+              >
+                {m.label.padEnd(labelWidth)}
+              </Text>{' '}
+              <Text dimColor>{m.tier.padEnd(9)}</Text>{' '}
+              {!connected && (
+                <Text color={theme.warning}>
+                  {st?.installed ? 'not signed in ' : 'not installed '}
+                </Text>
+              )}
+              {usedBy.map((r) => (
+                <Text key={r.id} color={r.color}>
+                  ✓ {r.label}{' '}
+                </Text>
+              ))}
+            </Text>
           );
         })}
-        {hiddenBelow > 0 && <Text dimColor> ▼ {hiddenBelow} more below (press ↓ or 1–4)</Text>}
+        <Text dimColor>{hiddenBelow > 0 ? `  ▼ ${hiddenBelow} more` : ' '}</Text>
       </Box>
 
       {selectedModel && (
-        <Box marginTop={1} flexDirection="column">
-          <Text dimColor>{selectedModel.description}</Text>
-          <Box gap={1}>
-            <Text bold color="cyan">
-              Effort:
-            </Text>
-            {validEfforts.map((lvl) => (
+        <Box flexDirection="column">
+          <Text dimColor wrap="truncate-end">
+            {selectedModel.description}
+          </Text>
+          <Text wrap="truncate-end">
+            <Text bold>Effort</Text>{' '}
+            {validEfforts.map((level) => (
               <Text
-                key={lvl}
-                bold={lvl === effectiveEffort}
-                color={lvl === effectiveEffort ? 'black' : 'white'}
-                backgroundColor={lvl === effectiveEffort ? 'cyan' : undefined}
+                key={level}
+                bold={level === effectiveEffort}
+                inverse={level === effectiveEffort}
+                dimColor={level !== effectiveEffort}
               >
-                {` ${lvl} `}
+                {` ${level} `}
               </Text>
             ))}
-          </Box>
+          </Text>
         </Box>
       )}
+
+      <Box marginTop={1}>
+        <KeyHints
+          hints={[
+            ['↑↓', 'Model'],
+            ['←→', 'Effort'],
+            ['Tab', 'Role'],
+            ['1–4', 'Provider'],
+            ['Enter', 'Save'],
+            ['Esc', 'Close'],
+          ]}
+        />
+      </Box>
     </Box>
   );
 }

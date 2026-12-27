@@ -254,6 +254,17 @@ function buildCombinedPrompt(req: ProviderRunRequest): string {
   return req.prompt;
 }
 
+/**
+ * Codex remembers a session's sandbox, so these flags are passed on every turn, including resumed
+ * ones. `--approve-for-me` already implies the workspace-write sandbox and rejects `-s`.
+ */
+function buildSandboxArgs(req: ProviderRunRequest): string[] {
+  if (req.role === 'planner' || req.role === 'reviewer') return ['-s', 'read-only'];
+  if (req.permissionPolicy === 'full-access') return ['--dangerously-bypass-approvals-and-sandbox'];
+  if (req.permissionPolicy === 'edits-only') return ['-s', 'workspace-write'];
+  return ['--approve-for-me'];
+}
+
 export class CodexAdapter implements ProviderAdapter {
   readonly id = 'codex' as const;
   readonly displayName = 'OpenAI Codex';
@@ -357,6 +368,8 @@ export class CodexAdapter implements ProviderAdapter {
     if (req.sessionId) {
       const args: string[] = [
         'exec',
+        // `resume` itself has no sandbox option; these must come before it.
+        ...buildSandboxArgs(req),
         'resume',
         req.sessionId,
         '--json',
@@ -384,17 +397,9 @@ export class CodexAdapter implements ProviderAdapter {
       '--skip-git-repo-check',
       '-o',
       outputFile,
+      ...buildSandboxArgs(req),
+      '-',
     ];
-
-    if (req.role === 'planner' || req.role === 'reviewer') {
-      args.push('-s', 'read-only');
-    } else if (req.permissionPolicy === 'accept-edits' || req.permissionPolicy === 'edits-only') {
-      args.push('-s', 'workspace-write', '--approve-for-me');
-    } else {
-      args.push('--dangerously-bypass-approvals-and-sandbox');
-    }
-
-    args.push('-');
 
     return {
       command: this.binaryName,

@@ -8,8 +8,9 @@ Every AI agent and human contributor working in `orchestrator-agent` MUST follow
 
 1. **Zero Credential Access**: Never read, parse, copy, log, or cache provider authentication files, OAuth tokens, cookies, or keychains (`~/.claude*`, `~/.codex*`, `~/.gemini*`). Authentication is delegated exclusively to the official `claude`, `codex`, and `agy` CLI binaries.
 2. **No Shell String Interpolation**: Always spawn child processes through `src/providers/process.ts` using `cross-spawn` with explicit `args: string[]`. Never build shell command strings with interpolated user input.
-3. **Read-Only Planner Enforcement**: Planner and Reviewer roles MUST always map to each CLI's read-only / plan mode (`--permission-mode plan` for Claude, `-s read-only` for Codex, `--mode plan` for Antigravity).
-4. **No Secret Leakage in Tests or Logs**: Never commit real tokens, real user home paths, or private session transcripts in test fixtures.
+3. **Read-Only Planner Enforcement**: Planner and Reviewer roles MUST always map to each CLI's read-only / plan mode (`--permission-mode plan` for Claude, `-s read-only` for Codex, `--mode plan` for Antigravity), including on resumed sessions.
+4. **Sandbox by Default**: Flags that disable a provider's sandbox or approval checks may only be used under the `full-access` policy, which the user must choose explicitly.
+5. **No Secret Leakage in Tests or Logs**: Never commit real tokens, real user home paths, or private session transcripts in test fixtures.
 
 ---
 
@@ -52,7 +53,7 @@ src/cli.ts -> src/tui/ -> src/orchestrator/ -> src/providers/ & src/storage/ -> 
 
 ## 5. Branching, Commits & Verification
 
-1. Never push directly to `main`. Create a descriptive topic branch (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `refactor/<slug>`, `chore/<slug>`).
+1. Never push directly to `master`. Create a descriptive topic branch (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `refactor/<slug>`, `chore/<slug>`).
 2. Follow **Conventional Commits** (`feat(providers): ...`, `fix(engine): ...`, `test(storage): ...`, `docs: ...`).
 3. Run `npm run check` (`format:check`, `lint`, `typecheck`, `test`, `build`) before opening a PR or marking a task complete.
 4. Update `.ai/MEMORY.md` whenever you introduce a new architectural invariant, discover a CLI version quirk, or change a cross-module contract.

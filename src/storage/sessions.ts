@@ -2,12 +2,34 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  AgentRole,
   OrchestrationRunRecord,
   PlanArtifact,
   ProviderId,
+  ProviderSessionKey,
   SlotConfig,
   WorkspaceSession,
 } from '../types.js';
+
+export function providerSessionKey(provider: ProviderId, role: AgentRole): ProviderSessionKey {
+  return `${provider}:${role === 'implementer' ? 'implementer' : 'planner'}`;
+}
+
+export function listSessionProviders(session: WorkspaceSession): ProviderId[] {
+  const ids = Object.keys(session.providerSessions).map((key) => key.split(':')[0] as ProviderId);
+  return [...new Set(ids)];
+}
+
+/** Older files stored one session per provider without its role, which is unsafe to resume. */
+function parseWorkspaceSession(raw: string): WorkspaceSession {
+  const session = JSON.parse(raw) as WorkspaceSession;
+  return {
+    ...session,
+    providerSessions: Object.fromEntries(
+      Object.entries(session.providerSessions ?? {}).filter(([key]) => key.includes(':')),
+    ),
+  };
+}
 
 export function getWorkspaceOrchestratorDir(cwd: string): string {
   return path.join(cwd, '.orchestrator');
@@ -19,6 +41,17 @@ export function getPlansDir(cwd: string): string {
 
 export function getSessionsDir(cwd: string): string {
   return path.join(getWorkspaceOrchestratorDir(cwd), 'sessions');
+}
+
+/**
+ * Creates a folder in `.orchestrator/`. Its own ignore file keeps plans and session history out of
+ * the user's commits without touching the project's `.gitignore`.
+ */
+async function ensureOrchestratorDir(cwd: string, dir: string): Promise<void> {
+  await fs.mkdir(dir, { recursive: true });
+  await fs
+    .writeFile(path.join(getWorkspaceOrchestratorDir(cwd), '.gitignore'), '*\n', { flag: 'wx' })
+    .catch(() => undefined);
 }
 
 export function slugify(input: string, maxLength = 42): string {
@@ -85,7 +118,7 @@ export async function savePlanArtifact(
   const now = new Date();
   const iso = now.toISOString();
   const plansDir = getPlansDir(cwd);
-  await fs.mkdir(plansDir, { recursive: true });
+  await ensureOrchestratorDir(cwd, plansDir);
 
   const artifact: PlanArtifact = params.existing
     ? {
@@ -162,7 +195,7 @@ export async function createWorkspaceSession(cwd: string): Promise<WorkspaceSess
 
 export async function saveWorkspaceSession(cwd: string, session: WorkspaceSession): Promise<void> {
   const sessionsDir = getSessionsDir(cwd);
-  await fs.mkdir(sessionsDir, { recursive: true });
+  await ensureOrchestratorDir(cwd, sessionsDir);
   const updated: WorkspaceSession = {
     ...session,
     updatedAt: new Date().toISOString(),
@@ -178,7 +211,7 @@ export async function loadWorkspaceSession(
   const filePath = path.join(getSessionsDir(cwd), `${sessionId}.json`);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    return JSON.parse(raw) as WorkspaceSession;
+    return parseWorkspaceSession(raw);
   } catch {
     return null;
   }
@@ -193,7 +226,7 @@ export async function listWorkspaceSessions(cwd: string): Promise<WorkspaceSessi
       jsonFiles.map(async (name) => {
         try {
           const raw = await fs.readFile(path.join(sessionsDir, name), 'utf8');
-          return JSON.parse(raw) as WorkspaceSession;
+          return parseWorkspaceSession(raw);
         } catch {
           return null;
         }
@@ -209,7 +242,7 @@ export async function listWorkspaceSessions(cwd: string): Promise<WorkspaceSessi
 
 export function attachProviderSessionId(
   session: WorkspaceSession,
-  provider: ProviderId,
+  key: ProviderSessionKey,
   nativeSessionId: string,
 ): WorkspaceSession {
   return {
@@ -217,7 +250,7 @@ export function attachProviderSessionId(
     updatedAt: new Date().toISOString(),
     providerSessions: {
       ...session.providerSessions,
-      [provider]: nativeSessionId,
+      [key]: nativeSessionId,
     },
   };
 }
@@ -246,7 +279,7 @@ export async function saveCompactionArtifact(
   summary: string,
 ): Promise<string> {
   const sessionsDir = getSessionsDir(cwd);
-  await fs.mkdir(sessionsDir, { recursive: true });
+  await ensureOrchestratorDir(cwd, sessionsDir);
   const filePath = path.join(sessionsDir, `${sessionId}.compact.md`);
   const content = [
     '---',
@@ -279,15 +312,15 @@ export function applySessionCompaction(
 
 export function markCompactionDelivered(
   session: WorkspaceSession,
-  provider: ProviderId,
+  key: ProviderSessionKey,
 ): WorkspaceSession {
   const delivered = session.compactedDeliveredTo ?? [];
-  if (delivered.includes(provider)) {
+  if (delivered.includes(key)) {
     return session;
   }
   return {
     ...session,
     updatedAt: new Date().toISOString(),
-    compactedDeliveredTo: [...delivered, provider],
+    compactedDeliveredTo: [...delivered, key],
   };
 }
