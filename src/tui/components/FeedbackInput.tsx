@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Text, useInput } from 'ink';
+import { Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import { useTheme } from '../theme.js';
 
 /** A one-line text field. It shows the end of the text when that does not fit. */
@@ -15,7 +16,7 @@ export function FeedbackInput({
   const theme = useTheme();
   const [text, setText] = useState('');
 
-  useInput((input, key) => {
+  useKeys((input, key) => {
     if (key.escape) onCancel();
     else if (key.return) {
       if (text.trim()) onSubmit(text.trim());

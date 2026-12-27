@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import { useTheme } from '../theme.js';
 import { KeyHints } from './KeyHints.js';
 
@@ -32,7 +33,7 @@ export function SelectMenu({
   );
   const labelWidth = Math.max(...options.map((o) => o.value.length));
 
-  useInput((_input, key) => {
+  useKeys((_input, key) => {
     if (key.escape) onClose();
     else if (key.upArrow) setIndex((i) => (i - 1 + options.length) % options.length);
     else if (key.downArrow) setIndex((i) => (i + 1) % options.length);

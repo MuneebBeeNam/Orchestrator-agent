@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Box, useApp, useInput } from 'ink';
+import { Box, useApp } from 'ink';
+import { useKeys } from './hooks/useKeys.js';
 import type { OrchestrationEngine, OrchestrationSnapshot } from '../orchestrator/engine.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { saveConfig } from '../storage/config.js';
@@ -149,7 +150,7 @@ export function App({
     };
   }, [registry]);
 
-  useInput((input, key) => {
+  useKeys((input, key) => {
     if (key.ctrl && input === 'c') {
       if (snapshot.isRunning) {
         engine.abort();

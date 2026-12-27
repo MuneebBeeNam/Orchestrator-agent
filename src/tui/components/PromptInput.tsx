@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import {
   findCompletionTarget,
   getSuggestions,
@@ -149,7 +150,7 @@ export const PromptInput = React.memo(function PromptInput({
     }
   };
 
-  useInput(
+  useKeys(
     (input, key) => {
       if (isRunning) {
         // Ctrl+C is handled by the app, which also covers panels.

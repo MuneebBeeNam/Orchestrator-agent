@@ -131,17 +131,30 @@ async function startApp({ columns = 120, rows = 40 } = {}) {
     },
   );
   cleanup.push(() => app.unmount());
+  // Unread keys would be merged into one, as if they had been pasted.
+  // A timer here would let React's delayed effects run and hide lost keys.
+  const keyRead = async () => {
+    while (stdin.readableLength > 0) await new Promise<void>((r) => process.nextTick(r));
+  };
 
   return {
     engine,
     prompts,
     raw: () => raw,
+    /** Sends keys as separate events, with no time for React's delayed effects in between. */
+    async pressAtOnce(...keys: string[]) {
+      for (const key of keys) {
+        stdin.write(key);
+        await keyRead();
+      }
+    },
     /** The most recently drawn frame. */
     screen: () => last,
     async press(...keys: string[]) {
       for (const key of keys) {
         await new Promise((resolve) => setTimeout(resolve, 25));
         stdin.write(key);
+        await keyRead();
       }
       await new Promise((resolve) => setTimeout(resolve, 60));
     },
@@ -170,6 +183,14 @@ describe('App', () => {
     await app.press(KEY.enter);
     expect(app.screen()).toContain('Describe a task');
     expect(app.engine.getSnapshot().session.runs[0]?.outcome).toBe('completed');
+  });
+
+  it('loses no keys that arrive before the previous one is fully processed', async () => {
+    const app = await startApp();
+    await app.press(' ', KEY.backspace);
+    await app.pressAtOnce('/ask ', 'w', 'h', 'y', KEY.enter);
+    await expect.poll(() => app.prompts.length).toBe(1);
+    expect(app.prompts[0]!.prompt).toContain('why');
   });
 
   it('chooses permissions from a menu, and flags full access in the header', async () => {

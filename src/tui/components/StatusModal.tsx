@@ -1,5 +1,6 @@
 import React from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import { getQuotaWindows, pickFresherQuota } from '../../orchestrator/quota.js';
 import type { ProviderId, ProviderStatus, ProviderTelemetry } from '../../types.js';
 import { useTheme } from '../theme.js';
@@ -32,7 +33,7 @@ export function StatusModal({
   onClose,
 }: StatusModalProps): React.ReactElement {
   const theme = useTheme();
-  useInput((input, key) => {
+  useKeys((input, key) => {
     if (key.escape || key.return || input.toLowerCase() === 'q') onClose();
     else if (input.toLowerCase() === 'r') onRefresh();
   });

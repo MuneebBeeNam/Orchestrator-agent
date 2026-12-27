@@ -1,6 +1,7 @@
 import path from 'node:path';
 import React, { useMemo, useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import type { PlanArtifact, SlotConfig } from '../../types.js';
 import { useScroll } from '../hooks/useScroll.js';
 import { renderMarkdown } from '../markdown.js';
@@ -44,7 +45,7 @@ export function ApprovalGate({
   const scroll = useScroll(lines.length, height);
   const lastRow = Math.min(lines.length, scroll.offset + height);
 
-  useInput(
+  useKeys(
     (input, key) => {
       if (scroll.handleKey(input, key)) return;
       const lower = input.toLowerCase();

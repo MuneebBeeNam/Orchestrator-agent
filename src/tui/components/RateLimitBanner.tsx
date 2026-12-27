@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import type { RateLimitState } from '../../orchestrator/engine.js';
 import type { ModelDescriptor, ProviderStatus, SlotConfig } from '../../types.js';
 import { useTheme } from '../theme.js';
@@ -37,7 +38,7 @@ export function RateLimitBanner({
 
   const [selectedIdx, setSelectedIdx] = useState(0);
 
-  useInput(
+  useKeys(
     (_input, key) => {
       if (!active) return;
       if (key.escape) {

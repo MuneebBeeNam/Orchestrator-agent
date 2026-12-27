@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import { renderDiff } from '../diff.js';
 import { useScroll } from '../hooks/useScroll.js';
 import { useTheme } from '../theme.js';
@@ -36,7 +37,7 @@ export function DiffView({
   const added = files.reduce((sum, f) => sum + f.added, 0);
   const removed = files.reduce((sum, f) => sum + f.removed, 0);
 
-  useInput(
+  useKeys(
     (input, key) => {
       if (scroll.handleKey(input, key)) return;
       if (key.return || key.escape || input === 'q') onClose();

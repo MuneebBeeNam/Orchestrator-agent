@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Feed times are shown in local time instead of UTC.
 - `orch run` no longer ignores `--planner`, `--impl`, `--auto`, `--review` and `--no-smart`.
 - New messages no longer disappear after 60 feed entries.
+- Keys typed in quick succession, including Enter, are no longer lost.
 - Codex `edits-only` runs no longer fail on conflicting sandbox flags, and resumed Codex turns keep the right sandbox.
 - Reviews include new, staged and committed files, and leave out changes made before the run.
 - Plans cancelled at the approval gate are recorded as cancelled.

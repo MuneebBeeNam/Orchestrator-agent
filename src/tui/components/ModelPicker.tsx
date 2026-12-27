@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import type {
   EffortSetting,
   ModelDescriptor,
@@ -103,7 +104,7 @@ export function ModelPicker({
   const hiddenAbove = windowStart;
   const hiddenBelow = Math.max(0, filteredModels.length - (windowStart + visibleSlice.length));
 
-  useInput((input, key) => {
+  useKeys((input, key) => {
     if (key.escape || input.toLowerCase() === 'q') {
       onClose();
       return;
