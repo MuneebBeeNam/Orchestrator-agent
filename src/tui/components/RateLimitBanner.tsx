@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
-import { Box, Text, useInput } from 'ink';
+import { Box, Text } from 'ink';
+import { useKeys } from '../hooks/useKeys.js';
 import type { RateLimitState } from '../../orchestrator/engine.js';
 import type { ModelDescriptor, ProviderStatus, SlotConfig } from '../../types.js';
+import { useTheme } from '../theme.js';
+import { KeyHints } from './KeyHints.js';
 
 interface RateLimitBannerProps {
   rateLimitInfo: RateLimitState;
@@ -20,6 +23,7 @@ export function RateLimitBanner({
   onSelectReplacement,
   onDismiss,
 }: RateLimitBannerProps): React.ReactElement {
+  const theme = useTheme();
   const connectedIds = new Set(
     statuses.filter((s) => s.installed && s.authenticated).map((s) => s.id),
   );
@@ -34,7 +38,7 @@ export function RateLimitBanner({
 
   const [selectedIdx, setSelectedIdx] = useState(0);
 
-  useInput(
+  useKeys(
     (_input, key) => {
       if (!active) return;
       if (key.escape) {
@@ -62,39 +66,43 @@ export function RateLimitBanner({
   );
 
   return (
-    <Box
-      flexDirection="column"
-      borderStyle="double"
-      borderColor="red"
-      paddingX={1}
-      marginBottom={1}
-    >
-      <Text bold color="red">
-        5-Hour Quota / Rate Limit Reached on {rateLimitInfo.provider} ({rateLimitInfo.role})
+    <Box flexDirection="column" borderStyle="round" borderColor={theme.danger} paddingX={1}>
+      <Text bold color={theme.danger} wrap="truncate-end">
+        {rateLimitInfo.provider} reached its limit
+        {rateLimitInfo.retryAfterText ? ` · available again ${rateLimitInfo.retryAfterText}` : ''}
       </Text>
-      <Text>{rateLimitInfo.message}</Text>
-      {rateLimitInfo.retryAfterText && (
-        <Text color="yellow">Estimated reset / retry: {rateLimitInfo.retryAfterText}</Text>
-      )}
-
-      <Box marginTop={1} flexDirection="column">
-        <Text bold color="cyan">
-          Select another provider to continue without losing your plan (↑/↓ + Enter, Esc to abort):
-        </Text>
+      <Text dimColor wrap="truncate-end">
+        Your task and plan are saved. Choose who continues as {rateLimitInfo.role}:
+      </Text>
+      <Box flexDirection="column" marginY={1}>
         {candidates.map((m, idx) => {
           const isSelected = idx === selectedIdx;
-          const isConn = connectedIds.has(m.provider);
+          const connected = connectedIds.has(m.provider);
           return (
-            <Text
-              key={`${m.provider}:${m.id}`}
-              color={isSelected ? 'green' : isConn ? 'white' : 'gray'}
-            >
-              {isSelected ? '❯ ' : '  '}
-              {m.provider} · {m.label} [{m.defaultEffort}] {isConn ? '● connected' : '○ offline'}
+            <Text key={`${m.provider}:${m.id}`} wrap="truncate-end">
+              <Text color={theme.accent}>{isSelected ? '❯ ' : '  '}</Text>
+              <Text
+                bold={isSelected}
+                color={isSelected ? theme.accent : undefined}
+                dimColor={!connected}
+              >
+                {m.label} ({m.defaultEffort})
+              </Text>{' '}
+              <Text dimColor>
+                {m.provider}
+                {connected ? '' : ' · not signed in'}
+              </Text>
             </Text>
           );
         })}
       </Box>
+      <KeyHints
+        hints={[
+          ['↑↓', 'Move'],
+          ['Enter', 'Continue'],
+          ['Esc', 'Cancel task'],
+        ]}
+      />
     </Box>
   );
 }

@@ -44,4 +44,10 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: node dist/cli.js --help
-      - run: npm pack --dry-run
+      - name: Install the packed tarball and run it like a user would
+        shell: bash
+        run: |
+          npm pack
+          npm install -g ./orchestrator-agent-*.tgz
+          orch --version
+          orch config

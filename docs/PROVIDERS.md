@@ -4,11 +4,13 @@
 
 ## Supported Providers Matrix
 
-| Provider               | Adapter File                   | Binary   | Auth Check                 | Streaming Flags                                                       | Plan Mode                | Edit Mode                             | Resume                      |
-| :--------------------- | :----------------------------- | :------- | :------------------------- | :-------------------------------------------------------------------- | :----------------------- | :------------------------------------ | :-------------------------- |
-| **Claude Pro**         | `src/providers/claude.ts`      | `claude` | `claude auth status`       | `-p --output-format stream-json --verbose --include-partial-messages` | `--permission-mode plan` | `--permission-mode acceptEdits`       | `--resume <id>`             |
-| **OpenAI Codex**       | `src/providers/codex.ts`       | `codex`  | `codex login status`       | `exec --json -C <cwd> -o <tmp> -`                                     | `-s read-only`           | `-s workspace-write --approve-for-me` | `exec resume <id> --json -` |
-| **Google Antigravity** | `src/providers/antigravity.ts` | `agy`    | `agy usage` / `agy models` | `-p --output-format stream-json`                                      | `--mode plan`            | `--mode accept-edits`                 | `--resume <id>`             |
+| Provider               | Adapter File                   | Binary   | Auth Check                 | Streaming Flags                                                       | Plan Mode                | Edit Mode                | Resume                                      |
+| :--------------------- | :----------------------------- | :------- | :------------------------- | :-------------------------------------------------------------------- | :----------------------- | :----------------------- | :------------------------------------------ |
+| **Claude Pro**         | `src/providers/claude.ts`      | `claude` | `claude auth status`       | `-p --output-format stream-json --verbose --include-partial-messages` | `--permission-mode plan` | `--permission-mode auto` | `--resume <id>`                             |
+| **OpenAI Codex**       | `src/providers/codex.ts`       | `codex`  | `codex login status`       | `exec --json -C <cwd> -o <tmp> -`                                     | `-s read-only`           | `--approve-for-me`       | `exec <sandbox flags> resume <id> --json -` |
+| **Google Antigravity** | `src/providers/antigravity.ts` | `agy`    | `agy usage` / `agy models` | `-p --output-format stream-json`                                      | `--mode plan`            | `--mode auto --sandbox`  | `--resume <id>`                             |
+
+The **Edit Mode** column shows the default `sandboxed` policy. `edits-only` uses `acceptEdits`, `-s workspace-write` and `--mode accept-edits`. `full-access` uses `--dangerously-bypass-approvals-and-sandbox` (Codex) and `--mode auto --dangerously-skip-permissions` (Antigravity); Claude keeps `auto`.
 
 ## Adding a New Provider Adapter
 

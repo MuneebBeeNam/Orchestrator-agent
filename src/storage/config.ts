@@ -6,13 +6,18 @@ import type { OrchestratorConfig, ProviderId, ProviderStatus, SlotConfig } from 
 
 const providerIdSchema = z.enum(['claude', 'codex', 'antigravity']);
 const effortLevelSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+const effortSettingSchema = z.enum(['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const executionModeSchema = z.enum(['gated', 'auto', 'plan-only', 'direct']);
-const permissionPolicySchema = z.enum(['accept-edits', 'auto']);
+// 'auto' and 'accept-edits' are pre-release names. 'auto' was the default rather than a choice, so
+// neither one counts as opting in to full access.
+const permissionPolicySchema = z
+  .enum(['sandboxed', 'edits-only', 'full-access', 'auto', 'accept-edits'])
+  .transform((policy) => (policy === 'auto' || policy === 'accept-edits' ? 'sandboxed' : policy));
 
 const slotConfigSchema = z.object({
   provider: providerIdSchema,
   model: z.string().min(1),
-  effort: effortLevelSchema,
+  effort: effortSettingSchema,
 });
 
 const customModelSchema = z.object({
@@ -28,26 +33,46 @@ export const orchestratorConfigSchema = z.object({
   planner: slotConfigSchema,
   implementer: slotConfigSchema,
   mode: executionModeSchema.default('gated'),
+  smartRouting: z.boolean().default(true),
   reviewPass: z.boolean().default(false),
-  implementerPermissionPolicy: permissionPolicySchema.default('accept-edits'),
+  implementerPermissionPolicy: permissionPolicySchema.default('sandboxed'),
+  theme: z.enum(['dark', 'light', 'ocean', 'mono']).default('dark'),
+  notifications: z.boolean().default(true),
   customModels: z.array(customModelSchema).default([]),
 });
+
+const LEGACY_CLAUDE_ALIASES: Record<string, string> = {
+  fable: 'claude-fable-5-2',
+  opus: 'claude-opus-5-6',
+  sonnet: 'claude-sonnet-5-6',
+  haiku: 'claude-haiku-5-5',
+};
+
+export function normalizeSlotConfig(slot: SlotConfig): SlotConfig {
+  if (slot.provider === 'claude') {
+    const mapped = LEGACY_CLAUDE_ALIASES[slot.model.toLowerCase()];
+    if (mapped) {
+      return { ...slot, model: mapped };
+    }
+  }
+  return slot;
+}
 
 export const DEFAULT_SLOTS_BY_PROVIDER: Record<
   ProviderId,
   { planner: SlotConfig; implementer: SlotConfig }
 > = {
   claude: {
-    planner: { provider: 'claude', model: 'opus', effort: 'high' },
-    implementer: { provider: 'claude', model: 'sonnet', effort: 'medium' },
+    planner: { provider: 'claude', model: 'claude-opus-5-6', effort: 'auto' },
+    implementer: { provider: 'claude', model: 'claude-sonnet-5-6', effort: 'auto' },
   },
   codex: {
-    planner: { provider: 'codex', model: 'gpt-5.4', effort: 'high' },
-    implementer: { provider: 'codex', model: 'gpt-5.4', effort: 'medium' },
+    planner: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'auto' },
+    implementer: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'auto' },
   },
   antigravity: {
-    planner: { provider: 'antigravity', model: 'gemini-4-neon-high', effort: 'high' },
-    implementer: { provider: 'antigravity', model: 'gemini-4-carbon-medium', effort: 'medium' },
+    planner: { provider: 'antigravity', model: 'gemini-4-neon-high', effort: 'auto' },
+    implementer: { provider: 'antigravity', model: 'gemini-4-carbon-medium', effort: 'auto' },
   },
 };
 
@@ -57,8 +82,11 @@ export function getDefaultConfig(): OrchestratorConfig {
     planner: { ...DEFAULT_SLOTS_BY_PROVIDER.claude.planner },
     implementer: { ...DEFAULT_SLOTS_BY_PROVIDER.codex.implementer },
     mode: 'gated',
+    smartRouting: true,
     reviewPass: false,
-    implementerPermissionPolicy: 'accept-edits',
+    implementerPermissionPolicy: 'sandboxed',
+    theme: 'dark',
+    notifications: true,
     customModels: [],
   };
 }
@@ -71,30 +99,59 @@ export function getConfigPath(homeDir: string = os.homedir()): string {
   return path.join(getConfigDir(homeDir), 'config.json');
 }
 
-export async function loadConfig(configPath: string = getConfigPath()): Promise<{
+export interface LoadedConfig {
   config: OrchestratorConfig;
   existed: boolean;
-}> {
+  /** Why the saved file could not be used. `config` then holds defaults; the file is untouched. */
+  issue?: string;
+}
+
+function describeConfigError(err: unknown): string {
+  if (err instanceof z.ZodError) {
+    return err.issues.map((i) => `${i.path.join('.') || 'config'}: ${i.message}`).join('; ');
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+export async function loadConfig(configPath: string = getConfigPath()): Promise<LoadedConfig> {
   try {
     const raw = await fs.readFile(configPath, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    const validated = orchestratorConfigSchema.safeParse(parsed);
-    if (validated.success) {
-      return { config: validated.data, existed: true };
+    // Windows editors and PowerShell may add a byte order mark, which JSON.parse rejects.
+    const parsed = orchestratorConfigSchema.parse(JSON.parse(raw.replace(/^\uFEFF/, '')));
+    return {
+      config: {
+        ...parsed,
+        planner: normalizeSlotConfig(parsed.planner),
+        implementer: normalizeSlotConfig(parsed.implementer),
+      },
+      existed: true,
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { config: getDefaultConfig(), existed: false };
     }
-    return { config: getDefaultConfig(), existed: false };
-  } catch {
-    return { config: getDefaultConfig(), existed: false };
+    return { config: getDefaultConfig(), existed: true, issue: describeConfigError(err) };
   }
 }
 
+/** Saves the config. An existing file that cannot be read as valid config is backed up first. */
 export async function saveConfig(
   config: OrchestratorConfig,
   configPath: string = getConfigPath(),
-): Promise<void> {
+): Promise<{ backupPath?: string }> {
   const validated = orchestratorConfigSchema.parse(config);
   await fs.mkdir(path.dirname(configPath), { recursive: true });
+
+  let backupPath: string | undefined;
+  if ((await loadConfig(configPath)).issue) {
+    const { dir, name, ext } = path.parse(configPath);
+    backupPath = path.join(dir, `${name}.invalid-${Date.now()}${ext}`);
+    // Let a failed backup abort the save: never replace settings that were not preserved.
+    await fs.copyFile(configPath, backupPath);
+  }
+
   await fs.writeFile(configPath, `${JSON.stringify(validated, null, 2)}\n`, 'utf8');
+  return { backupPath };
 }
 
 /**

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { ClaudeAdapter } from '../../src/providers/claude.js';
+import {
+  ClaudeAdapter,
+  parseClaudeRateLimitEvent,
+  parseClaudeUsageJson,
+} from '../../src/providers/claude.js';
 import { createInitialParserState } from '../../src/providers/types.js';
 
 describe('ClaudeAdapter', () => {
@@ -36,7 +40,7 @@ describe('ClaudeAdapter', () => {
       prompt: 'Implement step 1',
       cwd: '/repo',
       sessionId: 'sess-abc',
-      permissionPolicy: 'accept-edits',
+      permissionPolicy: 'edits-only',
     });
 
     expect(built.args).toEqual(expect.arrayContaining(['--permission-mode', 'acceptEdits']));
@@ -113,6 +117,135 @@ describe('ClaudeAdapter', () => {
         type: 'rate_limited',
         provider: 'claude',
         retryAfterText: '2h 15m',
+      }),
+    ]);
+  });
+
+  it('inserts a paragraph break between assistant text blocks separated by tool calls', () => {
+    const state = createInitialParserState();
+
+    adapter.parseEventLine(
+      JSON.stringify({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text: 'Checking git status.' },
+        },
+      }),
+      state,
+    );
+    adapter.parseEventLine(
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }],
+        },
+      }),
+      state,
+    );
+    const secondDelta = adapter.parseEventLine(
+      JSON.stringify({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text: 'Working tree is clean.' },
+        },
+      }),
+      state,
+    );
+
+    expect(secondDelta).toEqual([
+      { type: 'text_delta', provider: 'claude', text: '\n\nWorking tree is clean.' },
+    ]);
+    expect(state.accumulatedText).toBe('Checking git status.\n\nWorking tree is clean.');
+  });
+
+  it('lists versioned Claude model names and IDs instead of generic Latest aliases', async () => {
+    const models = await adapter.listModels();
+    const ids = models.map((m) => m.id);
+    expect(ids).toEqual([
+      'claude-fable-5-2',
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
+      'claude-haiku-5-5',
+    ]);
+    for (const model of models) {
+      expect(model.label).not.toContain('(Latest)');
+    }
+  });
+
+  it('parses zero-token claude /usage JSON output and returns null for API-key cost output', () => {
+    const nowMs = Date.UTC(2026, 11, 27, 17, 0, 0);
+    const stdout = JSON.stringify({
+      is_error: false,
+      num_turns: 0,
+      result: [
+        'You are currently using your subscription to power your Claude Code usage',
+        '',
+        'Current session: 3% used · 1h 22m of 5h · resets Dec 28, 2:10am (Asia/Karachi)',
+        'Current week (all models): 29% used · day 7 of 7 · resets Dec 28, 9am (Asia/Karachi)',
+      ].join('\n'),
+    });
+
+    const quota = parseClaudeUsageJson(stdout, nowMs);
+    expect(quota).toMatchObject({
+      provider: 'claude',
+      fiveHourUsedPercent: 3,
+      fiveHourRemainingPercent: 97,
+      fiveHourResetsAt: new Date(nowMs + (300 - 82) * 60_000).toISOString(),
+      fiveHourResetLabel: 'Dec 28, 2:10am',
+      weeklyRemainingPercent: 71,
+    });
+
+    const subMinute = parseClaudeUsageJson(
+      JSON.stringify({
+        is_error: false,
+        result: 'Current session: 0% used · <1m of 5h · resets 5:00am (UTC)',
+      }),
+      nowMs,
+    );
+    expect(subMinute?.fiveHourRemainingPercent).toBe(100);
+    expect(subMinute?.fiveHourResetsAt).toBe(new Date(nowMs + 300 * 60_000).toISOString());
+
+    const apiKeyOut = JSON.stringify({
+      is_error: false,
+      result: 'Estimated cost:        $0.0000\nUsage: 0 input, 0 output',
+    });
+    expect(parseClaudeUsageJson(apiKeyOut, nowMs)).toBeNull();
+  });
+
+  it('parses stream rate_limit_event and emits quota_update', () => {
+    const payload = {
+      type: 'rate_limit_event',
+      session_id: 'claude-live-1',
+      rate_limit_info: {
+        status: 'allowed',
+        rateLimitType: 'five_hour',
+        resetsAt: 1798405800,
+        unifiedWindows: {
+          five_hour: { utilization: 0.14, resetsAt: 1798405800, status: 'allowed' },
+          seven_day: { utilization: 0.29, resetsAt: 1798430400, status: 'allowed' },
+        },
+      },
+    };
+
+    const parsed = parseClaudeRateLimitEvent(payload);
+    expect(parsed).toMatchObject({
+      provider: 'claude',
+      fiveHourUsedPercent: 14,
+      fiveHourRemainingPercent: 86,
+      fiveHourResetsAt: new Date(1798405800 * 1000).toISOString(),
+      weeklyRemainingPercent: 71,
+    });
+
+    const state = createInitialParserState();
+    const events = adapter.parseEventLine(JSON.stringify(payload), state);
+    expect(events).toEqual([
+      { type: 'session_init', provider: 'claude', sessionId: 'claude-live-1' },
+      expect.objectContaining({
+        type: 'quota_update',
+        provider: 'claude',
+        quota: expect.objectContaining({ fiveHourRemainingPercent: 86 }),
       }),
     ]);
   });

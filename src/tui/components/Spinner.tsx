@@ -3,7 +3,7 @@ import { Text } from 'ink';
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-export function Spinner({ color = 'cyan' }: { color?: string }): React.ReactElement {
+export function Spinner({ color }: { color?: string }): React.ReactElement {
   const [frame, setFrame] = useState(0);
 
   useEffect(() => {

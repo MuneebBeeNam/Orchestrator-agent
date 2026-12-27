@@ -13,6 +13,182 @@ import { execCapture, findBinary, runStreamingCommand } from './process.js';
 import { detectRateLimit } from './rateLimit.js';
 import type { BuiltCommand, ProviderAdapter, StreamParserState } from './types.js';
 
+function clampPercent(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function epochToIso(raw: unknown): string | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  const ms = raw > 1e12 ? raw : raw * 1000;
+  return new Date(ms).toISOString();
+}
+
+export function parseClaudeUsageJson(stdout: string, nowMs = Date.now()): QuotaInfo | null {
+  const jsonStart = stdout.indexOf('{');
+  if (jsonStart === -1) return null;
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(stdout.slice(jsonStart)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  if (parsed.is_error === true || typeof parsed.result !== 'string') {
+    return null;
+  }
+
+  const text = parsed.result;
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const sessionLine = lines.find((l) => /^current\s+session\s*:/i.test(l));
+  if (!sessionLine) return null;
+
+  let fiveHourUsedPercent: number | undefined;
+  let fiveHourRemainingPercent: number | undefined;
+  const usedMatch = sessionLine.match(/(\d+(?:\.\d+)?)%\s*used/i);
+  const leftMatch = sessionLine.match(/(\d+(?:\.\d+)?)%\s*(?:left|remaining)/i);
+  if (usedMatch?.[1]) {
+    fiveHourUsedPercent = clampPercent(Number(usedMatch[1]));
+    fiveHourRemainingPercent = 100 - fiveHourUsedPercent;
+  } else if (leftMatch?.[1]) {
+    fiveHourRemainingPercent = clampPercent(Number(leftMatch[1]));
+    fiveHourUsedPercent = 100 - fiveHourRemainingPercent;
+  }
+
+  if (fiveHourRemainingPercent === undefined) return null;
+
+  let fiveHourResetsAt: string | undefined;
+  const elapsedMatch = sessionLine.match(/((?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?|<\s*1\s*m)\s+of\s+5h/i);
+  if (elapsedMatch) {
+    let elapsedMins = 0;
+    if (/<\s*1\s*m/i.test(elapsedMatch[1]!)) {
+      elapsedMins = 0;
+    } else {
+      const hrs = elapsedMatch[2] ? Number(elapsedMatch[2]) : 0;
+      const mins = elapsedMatch[3] ? Number(elapsedMatch[3]) : 0;
+      elapsedMins = hrs * 60 + mins;
+    }
+    const remainingMins = Math.max(0, 300 - elapsedMins);
+    fiveHourResetsAt = new Date(nowMs + remainingMins * 60_000).toISOString();
+  } else {
+    const resetsInMatch = sessionLine.match(/resets\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?/i);
+    if (resetsInMatch && (resetsInMatch[1] || resetsInMatch[2])) {
+      const hrs = resetsInMatch[1] ? Number(resetsInMatch[1]) : 0;
+      const mins = resetsInMatch[2] ? Number(resetsInMatch[2]) : 0;
+      fiveHourResetsAt = new Date(nowMs + (hrs * 60 + mins) * 60_000).toISOString();
+    }
+  }
+
+  const labelMatch = sessionLine.match(/resets\s+([^(\n]+?)(?:\s*\([^)]+\))?$/i);
+  const fiveHourResetLabel = labelMatch?.[1]?.trim() || undefined;
+
+  let weeklyRemainingPercent: number | undefined;
+  const weekLine = lines.find((l) => /^current\s+week/i.test(l));
+  if (weekLine) {
+    const wUsed = weekLine.match(/(\d+(?:\.\d+)?)%\s*used/i);
+    const wLeft = weekLine.match(/(\d+(?:\.\d+)?)%\s*(?:left|remaining)/i);
+    if (wUsed?.[1]) {
+      weeklyRemainingPercent = 100 - clampPercent(Number(wUsed[1]));
+    } else if (wLeft?.[1]) {
+      weeklyRemainingPercent = clampPercent(Number(wLeft[1]));
+    }
+  }
+
+  const fiveHourRemaining = `5h: ${fiveHourRemainingPercent}% left`;
+  const weeklyRemaining =
+    weeklyRemainingPercent !== undefined ? `Weekly: ${weeklyRemainingPercent}% left` : undefined;
+  const summary = [fiveHourRemaining, weeklyRemaining].filter(Boolean).join(' | ');
+
+  return {
+    provider: 'claude',
+    summary,
+    fiveHourRemainingPercent,
+    fiveHourUsedPercent,
+    fiveHourResetsAt,
+    fiveHourResetLabel,
+    weeklyRemainingPercent,
+    fiveHourRemaining,
+    weeklyRemaining,
+    raw: text.trim(),
+    fetchedAt: new Date(nowMs).toISOString(),
+  };
+}
+
+export function parseClaudeRateLimitEvent(parsed: Record<string, unknown>): QuotaInfo | null {
+  if (parsed.type !== 'rate_limit_event') return null;
+  const info =
+    parsed.rate_limit_info && typeof parsed.rate_limit_info === 'object'
+      ? (parsed.rate_limit_info as Record<string, unknown>)
+      : undefined;
+  if (!info) return null;
+
+  const unified =
+    info.unifiedWindows && typeof info.unifiedWindows === 'object'
+      ? (info.unifiedWindows as Record<string, unknown>)
+      : undefined;
+  const fiveHourWin =
+    unified?.five_hour && typeof unified.five_hour === 'object'
+      ? (unified.five_hour as Record<string, unknown>)
+      : info.rateLimitType === 'five_hour' || info.rate_limit_type === 'five_hour'
+        ? info
+        : undefined;
+  const sevenDayWin =
+    unified?.seven_day && typeof unified.seven_day === 'object'
+      ? (unified.seven_day as Record<string, unknown>)
+      : undefined;
+
+  const readUsed = (win?: Record<string, unknown>): number | undefined => {
+    if (!win) return undefined;
+    if (typeof win.utilization === 'number' && Number.isFinite(win.utilization)) {
+      const pct = win.utilization <= 1 ? win.utilization * 100 : win.utilization;
+      return clampPercent(pct);
+    }
+    if (typeof win.used_percentage === 'number' && Number.isFinite(win.used_percentage)) {
+      return clampPercent(win.used_percentage);
+    }
+    return undefined;
+  };
+
+  const fiveHourUsedPercent = readUsed(fiveHourWin);
+  const fiveHourRemainingPercent =
+    fiveHourUsedPercent !== undefined ? 100 - fiveHourUsedPercent : undefined;
+  const fiveHourResetsAt = fiveHourWin
+    ? epochToIso(fiveHourWin.resetsAt ?? fiveHourWin.resets_at)
+    : undefined;
+
+  const weeklyUsed = readUsed(sevenDayWin);
+  const weeklyRemainingPercent = weeklyUsed !== undefined ? 100 - weeklyUsed : undefined;
+  const weeklyResetsAt = sevenDayWin
+    ? epochToIso(sevenDayWin.resetsAt ?? sevenDayWin.resets_at)
+    : undefined;
+
+  if (fiveHourRemainingPercent === undefined && weeklyRemainingPercent === undefined) {
+    return null;
+  }
+
+  const fiveHourRemaining =
+    fiveHourRemainingPercent !== undefined ? `5h: ${fiveHourRemainingPercent}% left` : undefined;
+  const weeklyRemaining =
+    weeklyRemainingPercent !== undefined ? `Weekly: ${weeklyRemainingPercent}% left` : undefined;
+
+  return {
+    provider: 'claude',
+    summary: [fiveHourRemaining, weeklyRemaining].filter(Boolean).join(' | '),
+    fiveHourRemainingPercent,
+    fiveHourUsedPercent,
+    fiveHourResetsAt,
+    weeklyRemainingPercent,
+    weeklyResetsAt,
+    fiveHourRemaining,
+    weeklyRemaining,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 function mapClaudeEffort(effort: EffortLevel): string {
   return effort === 'none' ? 'low' : effort;
 }
@@ -50,9 +226,10 @@ export class ClaudeAdapter implements ProviderAdapter {
       };
     }
 
-    const [versionRes, authRes] = await Promise.all([
+    const [versionRes, authRes, quotaRes] = await Promise.all([
       execCapture(this.binaryName, ['--version'], { timeoutMs: 5000 }),
       execCapture(this.binaryName, ['auth', 'status'], { timeoutMs: 6000 }),
+      this.getUsage().catch(() => null),
     ]);
 
     const version = versionRes.stdout.trim().split(/\r?\n/)[0] || undefined;
@@ -105,6 +282,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       version,
       authenticated,
       authDetail,
+      quota: authenticated ? quotaRes : null,
       loginCommand: this.loginCommand,
       installHint: this.installHint,
     };
@@ -115,7 +293,13 @@ export class ClaudeAdapter implements ProviderAdapter {
   }
 
   async getUsage(): Promise<QuotaInfo | null> {
-    return null;
+    const res = await execCapture(
+      this.binaryName,
+      ['-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'plan'],
+      { stdin: '/usage\n', timeoutMs: 8000 },
+    );
+    if (res.exitCode !== 0) return null;
+    return parseClaudeUsageJson(res.stdout);
   }
 
   buildCommand(req: ProviderRunRequest): BuiltCommand {
@@ -134,7 +318,11 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (req.role === 'planner' || req.role === 'reviewer') {
       args.push('--permission-mode', 'plan');
     } else {
-      args.push('--permission-mode', req.permissionPolicy === 'auto' ? 'auto' : 'acceptEdits');
+      // Claude's auto mode keeps its own safety checks, so it serves both other policies.
+      args.push(
+        '--permission-mode',
+        req.permissionPolicy === 'edits-only' ? 'acceptEdits' : 'auto',
+      );
     }
 
     if (req.sessionId) {
@@ -167,6 +355,14 @@ export class ClaudeAdapter implements ProviderAdapter {
       events.push({ type: 'session_init', provider: this.id, sessionId: parsed.session_id });
     }
 
+    if (type === 'rate_limit_event') {
+      const quota = parseClaudeRateLimitEvent(parsed);
+      if (quota) {
+        events.push({ type: 'quota_update', provider: this.id, quota });
+      }
+      return events;
+    }
+
     if (type === 'stream_event' && parsed.event && typeof parsed.event === 'object') {
       const inner = parsed.event as Record<string, unknown>;
       if (inner.type === 'content_block_delta' && inner.delta && typeof inner.delta === 'object') {
@@ -176,8 +372,19 @@ export class ClaudeAdapter implements ProviderAdapter {
           typeof delta.text === 'string' &&
           delta.text.length > 0
         ) {
-          state.accumulatedText += delta.text;
-          events.push({ type: 'text_delta', provider: this.id, text: delta.text });
+          let emitText = delta.text;
+          if (state.needsParagraphBreak) {
+            state.needsParagraphBreak = false;
+            if (
+              state.accumulatedText.length > 0 &&
+              !state.accumulatedText.endsWith('\n') &&
+              !/^\s/.test(emitText)
+            ) {
+              emitText = `\n\n${emitText}`;
+            }
+          }
+          state.accumulatedText += emitText;
+          events.push({ type: 'text_delta', provider: this.id, text: emitText });
         } else if (
           delta.type === 'thinking_delta' &&
           typeof delta.thinking === 'string' &&
@@ -196,6 +403,9 @@ export class ClaudeAdapter implements ProviderAdapter {
         if (!block || typeof block !== 'object') continue;
         const b = block as Record<string, unknown>;
         if (b.type === 'tool_use' && typeof b.name === 'string') {
+          if (state.accumulatedText.length > 0) {
+            state.needsParagraphBreak = true;
+          }
           events.push({
             type: 'tool_use',
             provider: this.id,

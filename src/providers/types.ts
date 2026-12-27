@@ -21,6 +21,8 @@ export interface StreamParserState {
   sessionId?: string;
   accumulatedText: string;
   lastError?: string;
+  lastFailedTool?: string;
+  needsParagraphBreak?: boolean;
   rateLimited: boolean;
   retryAfterText?: string;
   usage: UsageMetrics;

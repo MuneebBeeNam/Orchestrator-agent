@@ -1,15 +1,22 @@
 import crypto from 'node:crypto';
+import { findModelDescriptor } from '../providers/catalog.js';
 import type { ProviderRegistry } from '../providers/registry.js';
-import { execCapture } from '../providers/process.js';
 import {
+  applySessionCompaction,
   attachProviderSessionId,
+  listSessionProviders,
+  markCompactionDelivered,
+  providerSessionKey,
   reloadPlanArtifact,
+  saveCompactionArtifact,
   savePlanArtifact,
   saveWorkspaceSession,
   upsertRunRecord,
 } from '../storage/sessions.js';
 import type {
   AgentRole,
+  EffortLevel,
+  ModelDescriptor,
   NormalizedEvent,
   OrchestrationPhase,
   OrchestrationRunRecord,
@@ -19,18 +26,38 @@ import type {
   ProviderRunResult,
   ProviderTelemetry,
   SlotConfig,
+  TaskRoute,
+  TaskRoutingDecision,
   WorkspaceSession,
 } from '../types.js';
 import {
+  createWorkTreeTracker,
+  listWorkspaceFiles,
+  readGitContext,
+  type GitContextProvider,
+  type WorkTreeTracker,
+} from './git.js';
+import {
+  COMPACT_SYSTEM_PROMPT,
+  DIRECT_SYSTEM_PROMPT,
   IMPLEMENTER_SYSTEM_PROMPT,
   PLANNER_SYSTEM_PROMPT,
+  QA_SYSTEM_PROMPT,
   REVIEWER_SYSTEM_PROMPT,
+  buildAnswerPrompt,
+  buildCompactionPrompt,
+  buildDeterministicCompaction,
+  buildDirectPrompt,
+  buildFixPrompt,
   buildImplementerPrompt,
   buildPlannerPrompt,
   buildReviewerPrompt,
   buildRevisionPrompt,
+  parseReviewVerdict,
+  wrapPromptWithCompactedContext,
 } from './prompts.js';
 import { QuotaTracker } from './quota.js';
+import { isGitOperation, resolveEffectiveEffort, resolveTaskRoute } from './router.js';
 
 export interface FeedEntry {
   id: string;
@@ -42,6 +69,8 @@ export interface FeedEntry {
   thinking?: string;
   tools: Array<{ tool: string; summary: string; ok?: boolean }>;
   streaming?: boolean;
+  /** Set when the full text is shown elsewhere, so the feed needs only the beginning. */
+  preview?: boolean;
 }
 
 export interface RateLimitState {
@@ -51,101 +80,118 @@ export interface RateLimitState {
   retryAfterText?: string;
 }
 
+export interface CompactionResult {
+  summary: string;
+  artifactPath: string;
+  clearedProviders: ProviderId[];
+  turnsCompacted: number;
+  usedAi: boolean;
+}
+
 export interface OrchestrationSnapshot {
   phase: OrchestrationPhase;
+  /** The agent step that is running, or that a stopped run was in. */
+  step: PendingStep | null;
   config: OrchestratorConfig;
   session: WorkspaceSession;
   activeTask: string | null;
   activePlan: PlanArtifact | null;
   activeRole: AgentRole | null;
   activeSlot: SlotConfig | null;
+  activeRouting: TaskRoutingDecision | null;
+  activeResolvedEffort: { effort: EffortLevel; auto: boolean } | null;
   rateLimitInfo: RateLimitState | null;
   sameProviderWarning: boolean;
   feed: FeedEntry[];
+  feedEpoch: number;
   telemetry: Record<ProviderId, ProviderTelemetry>;
   isRunning: boolean;
   lastError: string | null;
   lastImplementerSummary: string | null;
 }
 
-export type GitContextProvider = () => Promise<{
-  branch?: string;
-  status?: string;
-  diff?: string;
-}>;
+export type PendingStep =
+  'answer' | 'planning' | 'revising' | 'implementing' | 'reviewing' | 'fixing' | 'direct';
 
-type PendingStep = 'planning' | 'revising' | 'implementing' | 'reviewing' | 'direct';
+const ROUTE_LABEL: Record<TaskRoute, string> = {
+  answer: 'quick answer',
+  direct: 'done without a plan',
+  orchestrate: 'planned first',
+};
 
-async function defaultGitContext(cwd: string): Promise<{
-  branch?: string;
-  status?: string;
-  diff?: string;
-}> {
-  const [branchRes, statusRes, diffRes] = await Promise.all([
-    execCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeoutMs: 3000 }),
-    execCapture('git', ['status', '--short'], { cwd, timeoutMs: 3000 }),
-    execCapture('git', ['diff'], { cwd, timeoutMs: 4000 }),
-  ]);
-
-  return {
-    branch: branchRes.exitCode === 0 ? branchRes.stdout.trim() || undefined : undefined,
-    status: statusRes.exitCode === 0 ? statusRes.stdout.trim() : undefined,
-    diff: diffRes.exitCode === 0 ? diffRes.stdout : undefined,
-  };
-}
+/** How many times the Implementer may address review findings before the user takes over. */
+const MAX_FIX_ROUNDS = 2;
 
 export class OrchestrationEngine {
   private readonly cwd: string;
   private readonly registry: Pick<ProviderRegistry, 'getAdapter'>;
   private readonly quota: QuotaTracker;
   private readonly gitContext: GitContextProvider;
+  private readonly workTree: WorkTreeTracker;
   private readonly listeners = new Set<(snapshot: OrchestrationSnapshot) => void>();
 
   private config: OrchestratorConfig;
   private session: WorkspaceSession;
+  private models: ModelDescriptor[];
   private phase: OrchestrationPhase = 'idle';
   private activeTask: string | null = null;
   private activePlan: PlanArtifact | null = null;
   private activeRole: AgentRole | null = null;
   private activeSlot: SlotConfig | null = null;
+  private activeRouting: TaskRoutingDecision | null = null;
+  private activeResolvedEffort: { effort: EffortLevel; auto: boolean } | null = null;
   private activeRunId: string | null = null;
   private pendingStep: PendingStep | null = null;
   private pendingRevisionFeedback: string | null = null;
+  private workTreeBaseline: string | undefined;
+  private reviewFindings: string | null = null;
+  private fixRound = 0;
+  private fixRequestedByUser = false;
   private rateLimitInfo: RateLimitState | null = null;
   private feed: FeedEntry[] = [];
+  private feedEpoch = 0;
   private isRunning = false;
   private lastError: string | null = null;
   private lastImplementerSummary: string | null = null;
   private abortController: AbortController | null = null;
+  private emitTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: {
     cwd: string;
     registry: Pick<ProviderRegistry, 'getAdapter'>;
     config: OrchestratorConfig;
     session: WorkspaceSession;
+    models?: ModelDescriptor[];
     quota?: QuotaTracker;
     gitContext?: GitContextProvider;
+    workTree?: WorkTreeTracker;
   }) {
     this.cwd = options.cwd;
     this.registry = options.registry;
     this.config = structuredClone(options.config);
     this.session = structuredClone(options.session);
+    this.models = options.models ? [...options.models] : [];
     this.quota = options.quota ?? new QuotaTracker();
-    this.gitContext = options.gitContext ?? (() => defaultGitContext(this.cwd));
+    this.gitContext = options.gitContext ?? (() => readGitContext(this.cwd));
+    this.workTree = options.workTree ?? createWorkTreeTracker(this.cwd);
   }
 
   getSnapshot(): OrchestrationSnapshot {
     return {
       phase: this.phase,
+      step: this.pendingStep,
       config: structuredClone(this.config),
       session: structuredClone(this.session),
       activeTask: this.activeTask,
       activePlan: this.activePlan ? { ...this.activePlan } : null,
       activeRole: this.activeRole,
       activeSlot: this.activeSlot ? { ...this.activeSlot } : null,
+      activeRouting: this.activeRouting ? { ...this.activeRouting } : null,
+      activeResolvedEffort: this.activeResolvedEffort ? { ...this.activeResolvedEffort } : null,
       rateLimitInfo: this.rateLimitInfo ? { ...this.rateLimitInfo } : null,
       sameProviderWarning: this.quota.isSameProvider(this.config.planner, this.config.implementer),
       feed: this.feed.map((f) => ({ ...f, tools: [...f.tools] })),
+      feedEpoch: this.feedEpoch,
       telemetry: this.quota.getTelemetry(),
       isRunning: this.isRunning,
       lastError: this.lastError,
@@ -161,10 +207,22 @@ export class OrchestrationEngine {
   }
 
   private emit(): void {
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
     const snapshot = this.getSnapshot();
     for (const listener of this.listeners) {
       listener(snapshot);
     }
+  }
+
+  private scheduleEmit(): void {
+    if (this.emitTimer) return;
+    this.emitTimer = setTimeout(() => {
+      this.emitTimer = null;
+      this.emit();
+    }, 45);
   }
 
   private appendFeed(entry: Omit<FeedEntry, 'id' | 'timestamp'>): FeedEntry {
@@ -179,6 +237,10 @@ export class OrchestrationEngine {
     }
     this.emit();
     return created;
+  }
+
+  setModels(models: ModelDescriptor[]): void {
+    this.models = [...models];
   }
 
   updateConfig(patch: Partial<OrchestratorConfig>): OrchestratorConfig {
@@ -222,6 +284,7 @@ export class OrchestrationEngine {
 
   clearFeed(): void {
     this.feed = [];
+    this.feedEpoch += 1;
     this.emit();
   }
 
@@ -241,7 +304,32 @@ export class OrchestrationEngine {
     this.phase = 'cancelled';
     this.activeRole = null;
     this.activeSlot = null;
+    this.activeResolvedEffort = null;
     this.pushSystemMessage('Cancelled', 'Active agent process was stopped.');
+  }
+
+  private resolveTurnEffort(
+    slot: SlotConfig,
+    role: AgentRole,
+    overrideEffort?: EffortLevel,
+  ): { effort: EffortLevel; auto: boolean } {
+    const descriptor = findModelDescriptor(this.models, slot.provider, slot.model);
+    if (overrideEffort) {
+      return resolveEffectiveEffort({
+        setting: overrideEffort,
+        complexity: this.activeRouting?.complexity ?? 'low',
+        role,
+        route: this.activeRouting?.route ?? 'answer',
+        supportedEfforts: descriptor?.supportedEfforts,
+      });
+    }
+    return resolveEffectiveEffort({
+      setting: slot.effort,
+      complexity: this.activeRouting?.complexity ?? 'medium',
+      role,
+      route: this.activeRouting?.route ?? 'orchestrate',
+      supportedEfforts: descriptor?.supportedEfforts,
+    });
   }
 
   private async recordRunOutcome(
@@ -257,6 +345,8 @@ export class OrchestrationEngine {
       finishedAt: outcome === 'in_progress' ? undefined : new Date().toISOString(),
       task: this.activeTask,
       mode: this.config.mode,
+      route: this.activeRouting?.route,
+      resolvedEffort: this.activeResolvedEffort?.effort,
       planner: { ...this.config.planner },
       implementer: { ...this.config.implementer },
       planPath: this.activePlan?.filePath,
@@ -275,39 +365,64 @@ export class OrchestrationEngine {
     resumeSessionId?: string;
     feedKind: FeedEntry['kind'];
     title: string;
+    routeNote?: string;
+    overrideEffort?: EffortLevel;
+    skipCompactedContext?: boolean;
+    preview?: boolean;
   }): Promise<ProviderRunResult> {
     const adapter = this.registry.getAdapter(params.slot.provider);
+    const resolved = this.resolveTurnEffort(params.slot, params.role, params.overrideEffort);
+
     this.isRunning = true;
     this.activeRole = params.role;
     this.activeSlot = { ...params.slot };
+    this.activeResolvedEffort = resolved;
     this.lastError = null;
     this.rateLimitInfo = null;
     this.abortController = new AbortController();
 
+    const sessionKey = providerSessionKey(params.slot.provider, params.role);
+    const needsCompactedCarryover =
+      !params.skipCompactedContext &&
+      Boolean(this.session.compactedContext) &&
+      !(this.session.compactedDeliveredTo ?? []).includes(sessionKey);
+
+    const effectivePrompt =
+      needsCompactedCarryover && this.session.compactedContext
+        ? wrapPromptWithCompactedContext(params.prompt, this.session.compactedContext)
+        : params.prompt;
+
+    const subtitleParts = [
+      params.slot.model,
+      `${resolved.effort} effort${resolved.auto ? ' (auto)' : ''}`,
+      ...(params.routeNote ? [params.routeNote] : []),
+    ];
+
     const feedEntry = this.appendFeed({
       kind: params.feedKind,
       title: params.title,
-      subtitle: `${params.slot.provider}:${params.slot.model} (${params.slot.effort})`,
+      subtitle: subtitleParts.join(' · '),
       text: '',
       tools: [],
       streaming: true,
+      preview: params.preview,
     });
 
     const onEvent = (event: NormalizedEvent): void => {
       switch (event.type) {
         case 'session_init': {
-          this.session = attachProviderSessionId(this.session, event.provider, event.sessionId);
+          this.session = attachProviderSessionId(this.session, sessionKey, event.sessionId);
           void saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
           break;
         }
         case 'thinking': {
           feedEntry.thinking = event.text.slice(-240);
-          this.emit();
+          this.scheduleEmit();
           break;
         }
         case 'text_delta': {
           feedEntry.text += event.text;
-          this.emit();
+          this.scheduleEmit();
           break;
         }
         case 'tool_use': {
@@ -322,14 +437,24 @@ export class OrchestrationEngine {
           const last = feedEntry.tools[feedEntry.tools.length - 1];
           if (last && last.ok === undefined) {
             last.ok = event.ok;
+            if (event.summary && (!last.summary || !event.ok)) {
+              last.summary =
+                last.summary && !event.ok && !last.summary.includes(event.summary)
+                  ? `${last.summary} — ${event.summary}`
+                  : event.summary;
+            }
           }
           this.emit();
           break;
         }
+        case 'usage':
         case 'error':
         case 'rate_limited':
-        case 'usage':
         case 'done':
+          break;
+        case 'quota_update':
+          this.quota.recordQuota(event.provider, event.quota);
+          this.scheduleEmit();
           break;
       }
     };
@@ -338,8 +463,8 @@ export class OrchestrationEngine {
       {
         role: params.role,
         model: params.slot.model,
-        effort: params.slot.effort,
-        prompt: params.prompt,
+        effort: resolved.effort,
+        prompt: effectivePrompt,
         cwd: this.cwd,
         sessionId: params.resumeSessionId,
         systemPrompt: params.systemPrompt,
@@ -356,8 +481,13 @@ export class OrchestrationEngine {
     }
 
     this.quota.recordRun(result);
-    if (result.sessionId) {
-      this.session = attachProviderSessionId(this.session, result.provider, result.sessionId);
+    if (result.sessionId && !params.skipCompactedContext) {
+      this.session = attachProviderSessionId(this.session, sessionKey, result.sessionId);
+    }
+    if (needsCompactedCarryover && !result.error && !result.rateLimited) {
+      this.session = markCompactionDelivered(this.session, sessionKey);
+    }
+    if ((result.sessionId && !params.skipCompactedContext) || needsCompactedCarryover) {
       await saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
     }
 
@@ -365,6 +495,82 @@ export class OrchestrationEngine {
     this.abortController = null;
     this.emit();
     return result;
+  }
+
+  private resumableSession(slot: SlotConfig, role: AgentRole): string | undefined {
+    return this.session.providerSessions[providerSessionKey(slot.provider, role)];
+  }
+
+  /**
+   * Runs git work between agent turns as part of the task, so it can be aborted and no other task
+   * can start meanwhile. Returns false if the user aborted.
+   */
+  private async runBetweenTurns(work: () => Promise<void>): Promise<boolean> {
+    const controller = new AbortController();
+    const runId = this.activeRunId;
+    this.abortController = controller;
+    this.isRunning = true;
+    this.emit();
+    // Snapshots only improve the review; a git failure must not stop the task.
+    await work().catch(() => undefined);
+    if (controller.signal.aborted) {
+      // After an abort the user may already have started another task; leave its record alone.
+      if (this.activeRunId === runId) {
+        await this.recordRunOutcome('cancelled', 'Cancelled by user');
+      }
+      return false;
+    }
+    this.isRunning = false;
+    this.abortController = null;
+    return true;
+  }
+
+  private captureBaseline(): Promise<boolean> {
+    return this.runBetweenTurns(async () => {
+      this.workTreeBaseline = await this.workTree.capture();
+    });
+  }
+
+  /** Everything the last task changed in the workspace, or undefined if that is unknown. */
+  async getRunDiff(): Promise<string | undefined> {
+    if (!this.workTreeBaseline) return undefined;
+    return this.workTree.diffSince(this.workTreeBaseline).catch(() => undefined);
+  }
+
+  listFiles(): Promise<string[]> {
+    return listWorkspaceFiles(this.cwd).catch(() => []);
+  }
+
+  canRequestChanges(): boolean {
+    return (
+      !this.isRunning &&
+      this.activePlan?.status === 'implemented' &&
+      (this.phase === 'completed' || this.phase === 'needs_attention')
+    );
+  }
+
+  /** Sends the user's own feedback on a finished implementation back to the Implementer. */
+  async requestChanges(feedback: string): Promise<void> {
+    const trimmed = feedback.trim();
+    if (!trimmed || !this.canRequestChanges()) return;
+    this.appendFeed({ kind: 'user', title: 'Changes Requested', text: trimmed, tools: [] });
+    this.reviewFindings = trimmed;
+    this.fixRequestedByUser = true;
+    this.fixRound = 0;
+    await this.runFixStep();
+  }
+
+  private async finishRun(
+    outcome: 'completed' | 'needs_attention',
+    summary: string,
+  ): Promise<void> {
+    this.phase = outcome;
+    this.activeRole = null;
+    this.activeSlot = null;
+    this.activeResolvedEffort = null;
+    this.pendingStep = null;
+    await this.recordRunOutcome(outcome, summary.slice(0, 240));
+    this.emit();
   }
 
   private async handleTurnFailure(
@@ -415,32 +621,105 @@ export class OrchestrationEngine {
     return false;
   }
 
-  async startTask(task: string): Promise<void> {
+  async startTask(task: string, options?: { forceRoute?: TaskRoute }): Promise<void> {
     const trimmed = task.trim();
     if (!trimmed || this.isRunning) return;
 
+    const decision = resolveTaskRoute({
+      task: trimmed,
+      mode: this.config.mode,
+      smartRouting: this.config.smartRouting,
+      forceRoute: options?.forceRoute,
+    });
+
     this.activeTask = trimmed;
     this.activePlan = null;
+    this.activeRouting = decision;
+    this.activeResolvedEffort = null;
     this.lastImplementerSummary = null;
     this.lastError = null;
     this.rateLimitInfo = null;
+    this.workTreeBaseline = undefined;
+    this.reviewFindings = null;
+    this.fixRound = 0;
+    this.fixRequestedByUser = false;
     this.activeRunId = `run-${crypto.randomBytes(4).toString('hex')}`;
 
     this.appendFeed({
       kind: 'user',
       title: 'Task',
+      subtitle: `${ROUTE_LABEL[decision.route]} (${decision.reason})`,
       text: trimmed,
       tools: [],
     });
 
     await this.recordRunOutcome('in_progress');
 
-    if (this.config.mode === 'direct') {
+    if (decision.route === 'answer') {
+      await this.runAnswerStep();
+      return;
+    }
+
+    if (decision.route === 'direct') {
       await this.runDirectStep();
       return;
     }
 
     await this.runPlanningStep();
+  }
+
+  private getRecentActivityLines(maxItems = 6): string[] {
+    // Exclude the just-appended user entry for the active prompt itself.
+    const prior = this.feed.slice(0, -1).slice(-maxItems);
+    return prior.map((entry) => {
+      const toolSummary =
+        entry.tools.length > 0
+          ? ` | tools: ${entry.tools
+              .slice(-6)
+              .map(
+                (t) =>
+                  `${t.tool}${t.summary ? `(${t.summary.slice(0, 40)})` : ''}[${t.ok === false ? 'FAILED' : t.ok === true ? 'ok' : 'running'}]`,
+              )
+              .join(', ')}`
+          : '';
+      const textSnippet = entry.text.trim().replace(/\s+/g, ' ').slice(0, 220);
+      const header = entry.subtitle ? `${entry.title} (${entry.subtitle})` : entry.title;
+      return `- [${entry.kind}] ${header}${toolSummary}${textSnippet ? `: ${textSnippet}` : ''}`;
+    });
+  }
+
+  private async runAnswerStep(): Promise<void> {
+    if (!this.activeTask) return;
+    this.phase = 'planning';
+    this.pendingStep = 'answer';
+    this.emit();
+
+    const git = await this.gitContext().catch(() => ({}));
+    const slot = this.config.planner;
+    const prompt = buildAnswerPrompt(this.activeTask, git, this.getRecentActivityLines());
+
+    const result = await this.executeProviderTurn({
+      role: 'planner',
+      slot,
+      prompt,
+      systemPrompt: QA_SYSTEM_PROMPT,
+      resumeSessionId: this.resumableSession(slot, 'planner'),
+      feedKind: 'planner',
+      title: 'Quick Answer',
+    });
+
+    if (await this.handleTurnFailure(result, 'planner', 'answer')) {
+      return;
+    }
+
+    this.lastImplementerSummary = result.text;
+    this.phase = 'completed';
+    this.activeRole = null;
+    this.activeSlot = null;
+    this.activeResolvedEffort = null;
+    this.pendingStep = null;
+    await this.recordRunOutcome('completed', result.text.slice(0, 240));
+    this.emit();
   }
 
   private async runDirectStep(): Promise<void> {
@@ -449,12 +728,28 @@ export class OrchestrationEngine {
     this.pendingStep = 'direct';
     this.emit();
 
+    const git = await this.gitContext().catch(() => ({}));
     const slot = this.config.implementer;
+    if (
+      isGitOperation(this.activeTask) &&
+      slot.provider !== 'claude' &&
+      this.config.implementerPermissionPolicy !== 'full-access'
+    ) {
+      this.pushSystemMessage(
+        'Sandboxed Git',
+        `The ${slot.provider} sandbox can block git commits and pushes. If that happens, use a Claude Implementer or opt in with /permissions full-access.`,
+      );
+    }
+    if (!this.workTreeBaseline && !(await this.captureBaseline())) return;
+
+    const prompt = buildDirectPrompt(this.activeTask, git, this.getRecentActivityLines(4));
+
     const result = await this.executeProviderTurn({
       role: 'implementer',
       slot,
-      prompt: this.activeTask,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      prompt,
+      systemPrompt: DIRECT_SYSTEM_PROMPT,
+      resumeSessionId: this.resumableSession(slot, 'implementer'),
       feedKind: 'implementer',
       title: 'Direct Run',
     });
@@ -467,6 +762,7 @@ export class OrchestrationEngine {
     this.phase = 'completed';
     this.activeRole = null;
     this.activeSlot = null;
+    this.activeResolvedEffort = null;
     this.pendingStep = null;
     await this.recordRunOutcome('completed', result.text.slice(0, 240));
     this.emit();
@@ -487,9 +783,10 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: PLANNER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'planner'),
       feedKind: 'planner',
       title: 'Planner',
+      preview: this.config.mode !== 'plan-only',
     });
 
     if (await this.handleTurnFailure(result, 'planner', 'planning')) {
@@ -508,6 +805,7 @@ export class OrchestrationEngine {
       this.phase = 'completed';
       this.activeRole = null;
       this.activeSlot = null;
+      this.activeResolvedEffort = null;
       this.pendingStep = null;
       await this.recordRunOutcome('completed', `Plan saved to ${this.activePlan.filePath}`);
       this.pushSystemMessage('Plan Saved', `Saved to ${this.activePlan.filePath}`);
@@ -526,12 +824,12 @@ export class OrchestrationEngine {
     this.phase = 'awaiting_approval';
     this.activeRole = null;
     this.activeSlot = null;
+    this.activeResolvedEffort = null;
     this.pendingStep = null;
     this.appendFeed({
       kind: 'gate',
       title: 'Plan Ready for Review',
-      subtitle: this.activePlan.filePath,
-      text: `Saved plan to ${this.activePlan.filePath}. Press [a] Approve, [r] Revise, [e] Edit, [m] Change Implementer, or [x] Cancel.`,
+      text: `Saved to ${this.activePlan.filePath}`,
       tools: [],
     });
   }
@@ -558,9 +856,10 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: PLANNER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'planner'),
       feedKind: 'planner',
       title: 'Planner (Revision)',
+      preview: true,
     });
 
     if (await this.handleTurnFailure(result, 'planner', 'revising')) {
@@ -579,12 +878,12 @@ export class OrchestrationEngine {
     this.phase = 'awaiting_approval';
     this.activeRole = null;
     this.activeSlot = null;
+    this.activeResolvedEffort = null;
     this.pendingStep = null;
     this.appendFeed({
       kind: 'gate',
       title: 'Revised Plan Ready for Review',
-      subtitle: this.activePlan.filePath,
-      text: `Updated ${this.activePlan.filePath}. Press [a] Approve, [r] Revise, [e] Edit, [m] Change Implementer, or [x] Cancel.`,
+      text: `Saved to ${this.activePlan.filePath}`,
       tools: [],
     });
   }
@@ -607,6 +906,7 @@ export class OrchestrationEngine {
       status: 'approved',
     });
 
+    if (!(await this.captureBaseline())) return;
     await this.runImplementingStep();
   }
 
@@ -629,7 +929,7 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: IMPLEMENTER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'implementer'),
       feedKind: 'implementer',
       title: 'Implementer',
     });
@@ -655,6 +955,7 @@ export class OrchestrationEngine {
     this.phase = 'completed';
     this.activeRole = null;
     this.activeSlot = null;
+    this.activeResolvedEffort = null;
     this.pendingStep = null;
     await this.recordRunOutcome('completed', result.text.slice(0, 240));
     this.emit();
@@ -667,12 +968,18 @@ export class OrchestrationEngine {
     this.pendingStep = 'reviewing';
     this.emit();
 
-    const git = await this.gitContext().catch(() => ({ diff: '' }));
+    let diff: string | undefined;
+    const ready = await this.runBetweenTurns(async () => {
+      if (this.workTreeBaseline) diff = await this.workTree.diffSince(this.workTreeBaseline);
+      diff ??= (await this.gitContext()).diff;
+    });
+    if (!ready) return;
+
     const slot = this.config.planner;
     const prompt = buildReviewerPrompt(
       this.activeTask,
       this.activePlan.content,
-      git.diff ?? '',
+      diff ?? '',
       this.lastImplementerSummary ?? '',
     );
 
@@ -681,7 +988,7 @@ export class OrchestrationEngine {
       slot,
       prompt,
       systemPrompt: REVIEWER_SYSTEM_PROMPT,
-      resumeSessionId: this.session.providerSessions[slot.provider],
+      resumeSessionId: this.resumableSession(slot, 'reviewer'),
       feedKind: 'reviewer',
       title: 'Planner Verification Review',
     });
@@ -690,12 +997,198 @@ export class OrchestrationEngine {
       return;
     }
 
-    this.phase = 'completed';
+    const verdict = parseReviewVerdict(result.text);
+    if (verdict === 'approved') {
+      await this.finishRun('completed', result.text);
+      return;
+    }
+
+    if (verdict === 'changes_required' && this.fixRound < MAX_FIX_ROUNDS) {
+      this.reviewFindings = result.text;
+      this.fixRequestedByUser = false;
+      this.fixRound += 1;
+      await this.runFixStep();
+      return;
+    }
+
+    this.appendFeed({
+      kind: 'error',
+      title: 'Review Not Approved',
+      text:
+        verdict === 'unclear'
+          ? 'The reviewer gave no clear APPROVED or CHANGES REQUIRED verdict. Read its report above before relying on these changes.'
+          : `The reviewer still requires changes after ${MAX_FIX_ROUNDS} fix rounds. Its open findings are above.`,
+      tools: [],
+    });
+    await this.finishRun('needs_attention', result.text);
+  }
+
+  private async runFixStep(): Promise<void> {
+    if (!this.activePlan || !this.activeTask || !this.reviewFindings) return;
+
+    this.phase = 'implementing';
+    this.pendingStep = 'fixing';
+    this.emit();
+
+    const slot = this.config.implementer;
+    const result = await this.executeProviderTurn({
+      role: 'implementer',
+      slot,
+      prompt: buildFixPrompt(
+        this.activeTask,
+        this.activePlan.filePath,
+        this.activePlan.content,
+        this.reviewFindings,
+        this.fixRequestedByUser ? 'user' : 'reviewer',
+      ),
+      systemPrompt: IMPLEMENTER_SYSTEM_PROMPT,
+      resumeSessionId: this.resumableSession(slot, 'implementer'),
+      feedKind: 'implementer',
+      title: this.fixRequestedByUser ? 'Implementer (Your Changes)' : 'Implementer (Review Fixes)',
+      routeNote: this.fixRequestedByUser
+        ? undefined
+        : `fix round ${this.fixRound}/${MAX_FIX_ROUNDS}`,
+    });
+
+    if (await this.handleTurnFailure(result, 'implementer', 'fixing')) {
+      return;
+    }
+
+    this.lastImplementerSummary = result.text;
+    if (this.fixRequestedByUser && !this.config.reviewPass) {
+      await this.finishRun('completed', result.text);
+      return;
+    }
+    await this.runReviewPass();
+  }
+
+  async compactSession(options?: {
+    focus?: string;
+    fast?: boolean;
+  }): Promise<CompactionResult | null> {
+    if (this.isRunning) return null;
+
+    const clearedProviders = listSessionProviders(this.session);
+    const turnsCompacted = this.feed.length;
+    const git: { branch?: string; status?: string; diff?: string } = await this.gitContext().catch(
+      () => ({}),
+    );
+
+    const transcriptParts: string[] = [];
+    if (this.session.compactedContext) {
+      transcriptParts.push(`## Prior Compacted Context\n${this.session.compactedContext}`);
+    }
+    if (git.branch || git.status) {
+      transcriptParts.push(
+        `## Git State\nBranch: ${git.branch ?? 'unknown'}\n${git.status ? `Status:\n${git.status}` : ''}`,
+      );
+    }
+    if (this.activePlan) {
+      transcriptParts.push(
+        `## Active Plan (${this.activePlan.status})\nPath: ${this.activePlan.filePath}\nTask: ${this.activePlan.task}`,
+      );
+    }
+    if (this.session.runs.length > 0) {
+      transcriptParts.push(
+        `## Runs\n${this.session.runs
+          .slice(-12)
+          .map(
+            (r) =>
+              `- [${r.outcome}] ${r.task}${r.planPath ? ` (plan: ${r.planPath})` : ''}${r.summary ? ` -> ${r.summary}` : ''}`,
+          )
+          .join('\n')}`,
+      );
+    }
+    if (this.feed.length > 0) {
+      transcriptParts.push(
+        `## Recent Transcript\n${this.feed
+          .slice(-16)
+          .map(
+            (e) =>
+              `### ${e.title}${e.subtitle ? ` (${e.subtitle})` : ''}\n${e.text.slice(0, 1200)}`,
+          )
+          .join('\n\n')}`,
+      );
+    }
+
+    let summary = '';
+    let usedAi = false;
+
+    const hasHistory =
+      this.feed.length > 0 ||
+      this.session.runs.length > 0 ||
+      clearedProviders.length > 0 ||
+      Boolean(this.session.compactedContext);
+
+    if (!options?.fast && hasHistory) {
+      const slot = this.config.planner;
+      this.phase = 'planning';
+      this.emit();
+      const result = await this.executeProviderTurn({
+        role: 'planner',
+        slot,
+        prompt: buildCompactionPrompt(transcriptParts.join('\n\n'), options?.focus),
+        systemPrompt: COMPACT_SYSTEM_PROMPT,
+        resumeSessionId: undefined,
+        feedKind: 'system',
+        title: 'Compacting Session',
+        routeNote: 'low-effort summary',
+        overrideEffort: 'low',
+        skipCompactedContext: true,
+      });
+
+      if (!result.error && !result.rateLimited && result.text.trim().length > 0) {
+        summary = result.text.trim();
+        usedAi = true;
+      }
+    }
+
+    if (!summary) {
+      summary = buildDeterministicCompaction({
+        sessionId: this.session.id,
+        branch: git.branch,
+        status: git.status,
+        focus: options?.focus,
+        activePlanPath: this.activePlan?.filePath,
+        runs: this.session.runs,
+        recentEntries: this.feed.map((e) => ({ kind: e.kind, title: e.title, text: e.text })),
+      });
+    }
+
+    const artifactPath = await saveCompactionArtifact(this.cwd, this.session.id, summary);
+    this.session = applySessionCompaction(this.session, summary);
+    await saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
+
+    this.phase = 'idle';
     this.activeRole = null;
     this.activeSlot = null;
+    this.activeResolvedEffort = null;
     this.pendingStep = null;
-    await this.recordRunOutcome('completed', result.text.slice(0, 240));
-    this.emit();
+    this.rateLimitInfo = null;
+    this.feed = [];
+    this.feedEpoch += 1;
+
+    const resetList = clearedProviders.length > 0 ? clearedProviders.join(', ') : 'none linked yet';
+    this.appendFeed({
+      kind: 'system',
+      title: 'Session Compacted',
+      subtitle: `${usedAi ? 'AI summary' : 'fast local summary'} · reset: ${resetList}`,
+      text: [
+        `Compacted ${turnsCompacted} feed entries and reset native provider contexts (${resetList}).`,
+        `Saved summary to ${artifactPath} (${summary.length} chars) — injected once on each provider's next turn.`,
+        '',
+        summary,
+      ].join('\n'),
+      tools: [],
+    });
+
+    return {
+      summary,
+      artifactPath,
+      clearedProviders,
+      turnsCompacted,
+      usedAi,
+    };
   }
 
   async cancelPendingPlan(): Promise<void> {
@@ -708,12 +1201,15 @@ export class OrchestrationEngine {
         status: 'cancelled',
       });
     }
+    // Must run before the active task is cleared, or there is nothing left to record.
+    await this.recordRunOutcome('cancelled', 'Plan cancelled at approval gate');
     this.phase = 'idle';
     this.activePlan = null;
     this.activeTask = null;
+    this.activeRouting = null;
+    this.activeResolvedEffort = null;
     this.pendingStep = null;
     this.rateLimitInfo = null;
-    await this.recordRunOutcome('cancelled', 'Plan cancelled at approval gate');
     this.pushSystemMessage(
       'Plan Cancelled',
       'Returned to idle without spending Implementer quota.',
@@ -738,6 +1234,9 @@ export class OrchestrationEngine {
     );
 
     switch (stepToRetry) {
+      case 'answer':
+        await this.runAnswerStep();
+        break;
       case 'planning':
         await this.runPlanningStep();
         break;
@@ -749,6 +1248,9 @@ export class OrchestrationEngine {
         break;
       case 'reviewing':
         await this.runReviewPass();
+        break;
+      case 'fixing':
+        await this.runFixStep();
         break;
       case 'direct':
         await this.runDirectStep();

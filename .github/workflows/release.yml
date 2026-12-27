@@ -32,9 +32,9 @@ jobs:
 
       - run: npm ci
       - run: npm run check
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # Trusted publishing (OIDC) needs npm >= 11.5.1; no npm token is stored in this repository.
+      - run: npm install -g npm@11
+      - run: npm publish --access public
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

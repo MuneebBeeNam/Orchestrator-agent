@@ -45,13 +45,17 @@ flowchart TD
 4. **`src/orchestrator/`**
    - `prompts.ts`: Provider-agnostic structured handoff prompt templates (Planner, Revision, Implementer, Reviewer).
    - `quota.ts`: In-memory per-provider session telemetry, cooldown tracking, and same-provider quota overlap warning.
-   - `engine.ts`: Typed EventEmitter state machine (`idle -> planning -> awaiting_approval -> implementing -> reviewing -> completed | rate_limited | failed | cancelled`).
+   - `engine.ts`: Typed EventEmitter state machine (`idle -> planning -> awaiting_approval -> implementing -> reviewing -> completed | needs_attention | rate_limited | failed | cancelled`).
+   - `git.ts`: Git context plus working-tree snapshots taken through a temporary index, so reviews see every change since approval.
 
 5. **`src/tui/`**
-   - Ink React UI rendering persistent provider health pills, active Planner -> Implementer pipeline badges, streaming activity feed, interactive ApprovalGate, Model & Effort picker, Status/Usage modal, and slash-command input with autocomplete & history.
+   - `App.tsx`: layout, row budget, overlays and slash commands.
+   - `components/`: header with quota bars and progress, feed, prompt with command and file completion, ApprovalGate, DiffView, menus and panels.
+   - Pure and unit-tested: `text.ts` (wrapping, sanitizing), `markdown.ts`, `diff.ts`, `completion.ts`, `pipeline.ts` (progress stages).
+   - `theme.ts`: colors by purpose. Regular text always uses the terminal's own foreground color.
 
 6. **`src/cli.ts`**
-   - Parses CLI options via `commander`: default interactive TUI (`orch`) plus headless commands (`orch doctor`, `orch models`, `orch run`, `orch config`).
+   - Parses CLI options via `commander`: default interactive TUI (`orch`) plus headless commands (`orch setup`, `orch doctor`, `orch models`, `orch run`, `orch config`).
 
 ## Error Handling & Resilience
 

@@ -8,11 +8,32 @@ export interface ExecCaptureOptions {
   cwd?: string;
   timeoutMs?: number;
   stdin?: string;
+  /** Extra environment variables for this child process only. */
+  env?: Record<string, string>;
 }
 
 export interface ExecCaptureResult {
   exitCode: number | null;
   stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export interface JsonRpcRequestStep {
+  id: number;
+  method: string;
+  params?: Record<string, unknown>;
+  precedingNotification?: { method: string; params?: Record<string, unknown> };
+}
+
+export interface JsonRpcExchangeOptions {
+  cwd?: string;
+  timeoutMs?: number;
+  requests: JsonRpcRequestStep[];
+}
+
+export interface JsonRpcExchangeResult {
+  responses: Map<number, Record<string, unknown>>;
   stderr: string;
   timedOut: boolean;
 }
@@ -59,6 +80,7 @@ export async function execCapture(
 
     const child = spawn(command, args, {
       cwd: options.cwd,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -99,6 +121,153 @@ export async function execCapture(
       child.stdin?.write(options.stdin, 'utf8');
     }
     child.stdin?.end();
+  });
+}
+
+/** Runs a command attached to the user's terminal (installers, official login flows, editors). */
+export async function runInteractive(command: string, args: string[]): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: 'inherit' });
+    child.on('close', (code: number | null) => resolve(code));
+    child.on('error', () => resolve(null));
+  });
+}
+
+export async function execJsonRpc(
+  command: string,
+  args: string[],
+  options: JsonRpcExchangeOptions,
+): Promise<JsonRpcExchangeResult> {
+  const timeoutMs = options.timeoutMs ?? 6000;
+  const responses = new Map<number, Record<string, unknown>>();
+  if (options.requests.length === 0) {
+    return { responses, stderr: '', timedOut: false };
+  }
+
+  return new Promise((resolve) => {
+    let stdoutBuffer = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let stepIdx = 0;
+
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const sendJsonLine = (payload: Record<string, unknown>): void => {
+      try {
+        if (!child.stdin?.destroyed) {
+          child.stdin?.write(`${JSON.stringify(payload)}\n`, 'utf8');
+        }
+      } catch {
+        // Ignore write errors if subprocess exited early.
+      }
+    };
+
+    const sendStep = (step: JsonRpcRequestStep): void => {
+      if (step.precedingNotification) {
+        sendJsonLine({
+          jsonrpc: '2.0',
+          method: step.precedingNotification.method,
+          ...(step.precedingNotification.params
+            ? { params: step.precedingNotification.params }
+            : {}),
+        });
+      }
+      sendJsonLine({
+        jsonrpc: '2.0',
+        id: step.id,
+        method: step.method,
+        params: step.params ?? {},
+      });
+    };
+
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.stdin?.end();
+      } catch {
+        // Ignore close errors.
+      }
+      if (child.pid) {
+        killProcessTree(child.pid);
+      }
+      resolve({ responses, stderr, timedOut });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      finish();
+    }, timeoutMs);
+
+    child.stdin?.on('error', () => {
+      // Prevent unhandled EPIPE if CLI closes stdin before reading all messages.
+    });
+
+    const handleLine = (rawLine: string): void => {
+      const clean = rawLine.replace(/\r$/, '').trim();
+      if (!clean) return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(clean) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const currentStep = options.requests[stepIdx];
+      if (!currentStep || typeof parsed.id !== 'number' || parsed.id !== currentStep.id) {
+        return;
+      }
+
+      responses.set(currentStep.id, parsed);
+      if (parsed.error !== undefined) {
+        finish();
+        return;
+      }
+
+      stepIdx += 1;
+      const nextStep = options.requests[stepIdx];
+      if (nextStep) {
+        sendStep(nextStep);
+      } else {
+        finish();
+      }
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuffer += chunk.toString('utf8');
+      let newlineIdx = stdoutBuffer.indexOf('\n');
+      while (newlineIdx !== -1 && !settled) {
+        const line = stdoutBuffer.slice(0, newlineIdx);
+        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+        handleLine(line);
+        newlineIdx = stdoutBuffer.indexOf('\n');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err: Error) => {
+      stderr += err.message;
+      finish();
+    });
+
+    child.on('close', () => {
+      if (!settled && stdoutBuffer.trim().length > 0) {
+        handleLine(stdoutBuffer);
+        stdoutBuffer = '';
+      }
+      finish();
+    });
+
+    sendStep(options.requests[0]!);
   });
 }
 
