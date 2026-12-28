@@ -137,7 +137,7 @@ export function formatHeaderQuotaBadge(
 }
 
 export interface QuotaWindow {
-  label: '5h' | 'week';
+  label: '5h' | 'week' | 'month';
   percent: number;
   reset?: string;
 }
@@ -162,7 +162,7 @@ export function getQuotaWindows(quota?: QuotaInfo | null, nowMs = Date.now()): Q
       quota?.fiveHourResetsAt,
       quota?.fiveHourResetLabel,
     ),
-    ...toWindow('week', quota?.weeklyRemainingPercent, quota?.weeklyResetsAt),
+    ...toWindow(quota?.longWindow ?? 'week', quota?.weeklyRemainingPercent, quota?.weeklyResetsAt),
   ];
 }
 
@@ -189,7 +189,8 @@ export function formatDetailedQuotaLines(quota?: QuotaInfo | null, nowMs = Date.
   if (quota.weeklyRemainingPercent !== undefined) {
     const cd = quota.weeklyResetsAt ? formatResetCountdown(quota.weeklyResetsAt, nowMs) : null;
     const weeklyReset = cd && !cd.expired ? ` · resets in ${cd.text}` : '';
-    lines.push(`Weekly:   ${quota.weeklyRemainingPercent}% left${weeklyReset}`);
+    const label = quota.longWindow === 'month' ? 'Monthly: ' : 'Weekly:  ';
+    lines.push(`${label} ${quota.weeklyRemainingPercent}% left${weeklyReset}`);
   }
 
   if (lines.length === 0 && quota.summary) {

@@ -84,7 +84,7 @@ function ProviderRow({
   const badge = formatHeaderQuotaBadge(status, telemetry, nowMs);
   const limited = ready && Boolean(telemetry?.rateLimitedAt) && badge.color === 'red';
   const windows = getQuotaWindows(pickFresherQuota(status.quota, telemetry?.quota), nowMs);
-  // Each window needs 21 columns next to its bar.
+  // Each window needs at most 22 columns next to its bar.
   const barSize = Math.max(4, Math.min(24, Math.floor((columns - NAME_WIDTH - 4) / 2) - 22));
 
   return (
