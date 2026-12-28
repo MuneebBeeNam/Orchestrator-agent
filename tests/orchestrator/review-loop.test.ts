@@ -14,11 +14,12 @@ import type {
   ProviderRunRequest,
   ProviderRunResult,
 } from '../../src/types.js';
+import { removeTempDir } from '../helpers/temp-dir.js';
 
 const tempDirs: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+  await Promise.all(tempDirs.splice(0).map(removeTempDir));
 });
 
 type Call = ProviderRunRequest & { provider: ProviderId };

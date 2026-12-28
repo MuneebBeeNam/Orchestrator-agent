@@ -14,13 +14,12 @@ import type { ProviderAdapter } from '../../src/providers/types.js';
 import { getDefaultConfig } from '../../src/storage/config.js';
 import { createWorkspaceSession } from '../../src/storage/sessions.js';
 import type { ProviderStatus, ProviderTelemetry, QuotaInfo } from '../../src/types.js';
+import { removeTempDir } from '../helpers/temp-dir.js';
 
 const tempDirs: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(
-    tempDirs.splice(0, tempDirs.length).map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
+  await Promise.all(tempDirs.splice(0, tempDirs.length).map(removeTempDir));
 });
 
 function makeStatus(overrides: Partial<ProviderStatus> = {}): ProviderStatus {

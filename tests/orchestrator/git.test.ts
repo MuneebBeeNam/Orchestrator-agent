@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createWorkTreeTracker, listWorkspaceFiles } from '../../src/orchestrator/git.js';
 import { execCapture } from '../../src/providers/process.js';
 import { createWorkspaceSession } from '../../src/storage/sessions.js';
+import { removeTempDir } from '../helpers/temp-dir.js';
 
 let dir: string;
 
@@ -25,7 +26,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await fs.rm(dir, { recursive: true, force: true });
+  await removeTempDir(dir);
 });
 
 describe('createWorkTreeTracker', () => {

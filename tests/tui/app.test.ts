@@ -15,6 +15,7 @@ import { getDefaultConfig, saveConfig } from '../../src/storage/config.js';
 import { createWorkspaceSession } from '../../src/storage/sessions.js';
 import { App } from '../../src/tui/App.js';
 import type { ProviderId, ProviderRunRequest, ProviderStatus } from '../../src/types.js';
+import { removeTempDir } from '../helpers/temp-dir.js';
 
 // Never write to the real ~/.orchestrator-agent/config.json from a test.
 vi.mock('../../src/storage/config.js', async (importOriginal) => ({
@@ -63,7 +64,7 @@ beforeEach(async () => {
 afterEach(async () => {
   cleanup.forEach((fn) => fn());
   cleanup = [];
-  await fs.rm(cwd, { recursive: true, force: true });
+  await removeTempDir(cwd);
 });
 
 async function startApp({ columns = 120, rows = 40 } = {}) {
