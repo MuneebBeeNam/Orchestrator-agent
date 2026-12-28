@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import spawn from 'cross-spawn';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pkg from '../package.json';
+import { removeTempDir } from './helpers/temp-dir.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const tsx = pathToFileURL(path.join(root, 'node_modules/tsx/dist/loader.mjs')).href;
@@ -16,7 +17,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await fs.rm(dir, { recursive: true, force: true });
+  await removeTempDir(dir);
 });
 
 /** Runs the CLI with an empty home folder and PATH, so no real provider or setting is used. */

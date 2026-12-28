@@ -12,6 +12,7 @@ import type {
   ProviderRunRequest,
   ProviderRunResult,
 } from '../../src/types.js';
+import { removeTempDir } from '../helpers/temp-dir.js';
 
 const tempDirs: string[] = [];
 
@@ -22,9 +23,7 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
-  await Promise.all(
-    tempDirs.splice(0, tempDirs.length).map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
+  await Promise.all(tempDirs.splice(0, tempDirs.length).map(removeTempDir));
 });
 
 function createMockAdapter(
