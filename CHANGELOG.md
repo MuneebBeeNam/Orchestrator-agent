@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
 ### Fixed
 
 - Usage bars update after every turn instead of only after a restart ([#15](https://github.com/MuneebBeeNam/Orchestrator-agent/issues/15)).
