@@ -1,6 +1,6 @@
 {
   "name": "orchestrator-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Multi-provider terminal AI orchestrator connecting Claude Pro, OpenAI Codex, and Google Antigravity CLI sessions into a Planner -> Approve -> Implement workflow with isolated 5-hour limits.",
   "type": "module",
   "license": "MIT",
