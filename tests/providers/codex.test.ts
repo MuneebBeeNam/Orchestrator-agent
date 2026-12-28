@@ -1,3 +1,4 @@
+import { formatDetailedQuotaLines, getQuotaWindows } from '../../src/orchestrator/quota.js';
 import { describe, expect, it } from 'vitest';
 import {
   CodexAdapter,
@@ -242,7 +243,23 @@ describe('CodexAdapter', () => {
       weeklyRemainingPercent: 88,
       weeklyResetsAt: new Date(1798997528 * 1000).toISOString(),
     });
+    expect(quota?.longWindow).toBeUndefined();
     expect(parseCodexRateLimitsResult({})).toBeNull();
     expect(parseCodexRateLimitsResult(null)).toBeNull();
+  });
+
+  it('does not call a 30-day limit weekly', () => {
+    const now = Date.parse('2026-12-28T00:00:00.000Z');
+    const resetsAt = now / 1000 + 30 * 24 * 3600 - 60;
+    for (const primary of [
+      { usedPercent: 0, windowDurationMins: 43200, resetsAt },
+      // Close to its reset, only the duration tells the windows apart.
+      { usedPercent: 0, windowDurationMins: 43200, resetsAt: now / 1000 + 3600 },
+    ]) {
+      const quota = parseCodexRateLimitsResult({ rateLimits: { primary } }, now);
+      expect(quota).toMatchObject({ longWindow: 'month', summary: 'Monthly: 100% left' });
+      expect(getQuotaWindows(quota, now)[0]).toMatchObject({ label: 'month', percent: 100 });
+      expect(formatDetailedQuotaLines(quota, now)[0]).toContain('Monthly:  100% left · resets in');
+    }
   });
 });

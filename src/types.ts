@@ -58,6 +58,8 @@ export interface QuotaInfo {
   fiveHourResetLabel?: string;
   weeklyRemainingPercent?: number;
   weeklyResetsAt?: string;
+  /** Set when the provider's long limit covers a month instead of a week, as on some plans. */
+  longWindow?: 'month';
   fiveHourRemaining?: string;
   weeklyRemaining?: string;
   raw?: string;

@@ -14,7 +14,7 @@ import type * as ConfigModule from '../../src/storage/config.js';
 import { getDefaultConfig, saveConfig } from '../../src/storage/config.js';
 import { createWorkspaceSession } from '../../src/storage/sessions.js';
 import { App } from '../../src/tui/App.js';
-import type { ProviderId, ProviderRunRequest, ProviderStatus } from '../../src/types.js';
+import type { ProviderId, ProviderRunRequest, ProviderStatus, QuotaInfo } from '../../src/types.js';
 import { removeTempDir } from '../helpers/temp-dir.js';
 
 // Never write to the real ~/.orchestrator-agent/config.json from a test.
@@ -67,12 +67,20 @@ afterEach(async () => {
   await removeTempDir(cwd);
 });
 
-async function startApp({ columns = 120, rows = 40 } = {}) {
+async function startApp({
+  columns = 120,
+  rows = 40,
+  getUsage = async () => null,
+}: {
+  columns?: number;
+  rows?: number;
+  getUsage?: (id: ProviderId) => Promise<QuotaInfo | null>;
+} = {}) {
   const prompts: ProviderRunRequest[] = [];
   const adapter = (id: ProviderId) =>
     ({
       id,
-      getUsage: async () => null,
+      getUsage: () => getUsage(id),
       detect: async () => STATUSES.find((st) => st.id === id),
       listModels: async () => BUILTIN_MODELS.filter((m) => m.provider === id),
       run: async (req: ProviderRunRequest) => {
@@ -184,6 +192,32 @@ describe('App', () => {
     await app.press(KEY.enter);
     expect(app.screen()).toContain('Describe a task');
     expect(app.engine.getSnapshot().session.runs[0]?.outcome).toBe('completed');
+  });
+
+  it('shows the new usage after every turn, however slowly the CLI reports it', async () => {
+    const app = await startApp({
+      getUsage: async (id) => {
+        // The screen is redrawn several times before a real CLI has answered.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return {
+          provider: id,
+          summary: '',
+          weeklyRemainingPercent: id === 'codex' ? 64 : 37,
+          fetchedAt: new Date().toISOString(),
+        };
+      },
+    });
+    const { planner, implementer } = app.engine.getSnapshot().config;
+    const percent = (id: ProviderId) => (id === 'codex' ? '64%' : '37%');
+    expect(planner.provider).not.toBe(implementer.provider);
+
+    await app.press('Implement a widget', KEY.enter);
+    await expect.poll(app.screen).toContain('Review the plan');
+    await app.press('a');
+    await expect.poll(app.screen).toContain('Request changes');
+    await app.press(KEY.enter);
+    await expect.poll(app.screen).toContain(percent(planner.provider));
+    await expect.poll(app.screen).toContain(percent(implementer.provider));
   });
 
   it('loses no keys that arrive before the previous one is fully processed', async () => {

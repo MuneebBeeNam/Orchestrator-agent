@@ -60,7 +60,7 @@ export function StatusModal({
             {windows.map((w) => (
               <Box key={w.label} paddingLeft={2}>
                 <QuotaBar
-                  window={{ ...w, label: w.label.padEnd(4) as typeof w.label }}
+                  window={{ ...w, label: w.label.padEnd(5) as typeof w.label }}
                   size={Math.max(10, Math.min(40, columns - 40))}
                   resetWidth={20}
                 />

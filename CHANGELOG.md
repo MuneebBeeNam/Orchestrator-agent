@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Usage bars update after every turn instead of only after a restart ([#15](https://github.com/MuneebBeeNam/Orchestrator-agent/issues/15)).
+- Codex plans with a 30-day limit show it as monthly instead of weekly.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

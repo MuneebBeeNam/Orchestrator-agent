@@ -140,7 +140,9 @@ function epochToIso(raw: unknown): string | undefined {
   return new Date(ms).toISOString();
 }
 
-export function parseCodexRateLimitsResult(result: unknown): QuotaInfo | null {
+const WEEK_MINS = 7 * 24 * 60;
+
+export function parseCodexRateLimitsResult(result: unknown, nowMs = Date.now()): QuotaInfo | null {
   if (!result || typeof result !== 'object') return null;
   const obj = result as Record<string, unknown>;
 
@@ -217,6 +219,13 @@ export function parseCodexRateLimitsResult(result: unknown): QuotaInfo | null {
     ? epochToIso(weeklyWindow.resetsAt ?? weeklyWindow.resets_at)
     : undefined;
 
+  // Some plans have a 30-day limit instead of a weekly one.
+  const isMonthly =
+    weeklyWindow !== undefined &&
+    ((getWindowMins(weeklyWindow) ?? 0) > 2 * WEEK_MINS ||
+      (weeklyResetsAt !== undefined &&
+        Date.parse(weeklyResetsAt) - nowMs > 1.1 * WEEK_MINS * 60_000));
+
   if (fiveHourRemainingPercent === undefined && weeklyRemainingPercent === undefined) {
     return null;
   }
@@ -224,7 +233,9 @@ export function parseCodexRateLimitsResult(result: unknown): QuotaInfo | null {
   const fiveHourRemaining =
     fiveHourRemainingPercent !== undefined ? `5h: ${fiveHourRemainingPercent}% left` : undefined;
   const weeklyRemaining =
-    weeklyRemainingPercent !== undefined ? `Weekly: ${weeklyRemainingPercent}% left` : undefined;
+    weeklyRemainingPercent !== undefined
+      ? `${isMonthly ? 'Monthly' : 'Weekly'}: ${weeklyRemainingPercent}% left`
+      : undefined;
   const summary = [fiveHourRemaining, weeklyRemaining].filter(Boolean).join(' | ');
 
   return {
@@ -235,6 +246,7 @@ export function parseCodexRateLimitsResult(result: unknown): QuotaInfo | null {
     fiveHourResetsAt,
     weeklyRemainingPercent,
     weeklyResetsAt,
+    ...(isMonthly ? { longWindow: 'month' as const } : {}),
     fiveHourRemaining,
     weeklyRemaining,
     fetchedAt: new Date().toISOString(),
