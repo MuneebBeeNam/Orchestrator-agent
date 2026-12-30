@@ -378,6 +378,7 @@ program
       }
     }
 
+    await engine.whenUsageReported();
     if (['failed', 'rate_limited', 'needs_attention'].includes(snap.phase)) {
       process.exitCode = 1;
     }

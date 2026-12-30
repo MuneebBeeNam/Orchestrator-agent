@@ -220,6 +220,27 @@ describe('App', () => {
     await expect.poll(app.screen).toContain(percent(implementer.provider));
   });
 
+  it('shows how much of each limit a run used', async () => {
+    const left: Partial<Record<ProviderId, number>> = {};
+    const app = await startApp({
+      getUsage: async (id) => {
+        left[id] = (left[id] ?? 100) - 4;
+        return {
+          provider: id,
+          summary: '',
+          fiveHourRemainingPercent: left[id],
+          fetchedAt: new Date().toISOString(),
+        };
+      },
+    });
+    await app.press('Implement a widget', KEY.enter);
+    await expect.poll(app.screen).toContain('Review the plan');
+    await app.press('a');
+    await expect.poll(app.screen).toContain('Request changes');
+    await expect.poll(app.raw).toContain('Usage for This Run');
+    expect(app.raw()).toMatch(/\w+ 4% · \w+ 4% of the 5h limit/);
+  });
+
   it('loses no keys that arrive before the previous one is fully processed', async () => {
     const app = await startApp();
     await app.press(' ', KEY.backspace);
@@ -261,6 +282,24 @@ describe('App', () => {
     expect(app.screen()).toContain('/ask first line');
     await app.press(KEY.down);
     expect(app.screen()).toContain('unsent');
+  });
+
+  it('moves through wrapped text with the arrows before it opens the history', async () => {
+    const app = await startApp({ columns: 60 });
+    await app.press('/ask older', KEY.enter);
+    await expect.poll(() => app.prompts.length).toBe(1);
+    await expect.poll(app.screen).toContain('Describe a task');
+
+    // 52 characters fit in a row, so this takes three.
+    const long = 'x'.repeat(120);
+    await app.press(long, KEY.up, 'A', KEY.up, 'B');
+    expect(app.screen()).not.toContain('older');
+    await app.press(KEY.up);
+    expect(app.screen()).toContain('/ask older');
+    await app.press(KEY.down, KEY.enter);
+    await expect.poll(() => app.prompts.length).toBe(2);
+    const text = app.prompts[1]!.prompt;
+    expect(text).toMatch(/x+Bx+Ax+/);
   });
 
   it.each([

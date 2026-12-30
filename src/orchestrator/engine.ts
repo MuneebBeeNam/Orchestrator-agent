@@ -25,6 +25,7 @@ import type {
   ProviderId,
   ProviderRunResult,
   ProviderTelemetry,
+  QuotaInfo,
   SlotConfig,
   TaskRoute,
   TaskRoutingDecision,
@@ -58,6 +59,7 @@ import {
 } from './prompts.js';
 import { QuotaTracker } from './quota.js';
 import { isGitOperation, resolveEffectiveEffort, resolveTaskRoute } from './router.js';
+import { computeRunUsage, formatRunUsage, hasReportedQuota, type TurnQuota } from './runUsage.js';
 
 export interface FeedEntry {
   id: string;
@@ -141,6 +143,9 @@ export class OrchestrationEngine {
   private activeRouting: TaskRoutingDecision | null = null;
   private activeResolvedEffort: { effort: EffortLevel; auto: boolean } | null = null;
   private activeRunId: string | null = null;
+  /** Limits read before and after each turn of the active run. */
+  private runTurns: Array<Promise<TurnQuota>> = [];
+  private usageReport: Promise<void> = Promise.resolve();
   private pendingStep: PendingStep | null = null;
   private pendingRevisionFeedback: string | null = null;
   private workTreeBaseline: string | undefined;
@@ -337,11 +342,10 @@ export class OrchestrationEngine {
     summary?: string,
   ): Promise<void> {
     if (!this.activeRunId || !this.activeTask) return;
+    const previous = this.session.runs.find((r) => r.id === this.activeRunId);
     const record: OrchestrationRunRecord = {
       id: this.activeRunId,
-      startedAt:
-        this.session.runs.find((r) => r.id === this.activeRunId)?.startedAt ??
-        new Date().toISOString(),
+      startedAt: previous?.startedAt ?? new Date().toISOString(),
       finishedAt: outcome === 'in_progress' ? undefined : new Date().toISOString(),
       task: this.activeTask,
       mode: this.config.mode,
@@ -352,9 +356,50 @@ export class OrchestrationEngine {
       planPath: this.activePlan?.filePath,
       outcome,
       summary,
+      usage: previous?.usage,
     };
     this.session = upsertRunRecord(this.session, record);
     await saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
+    // The CLIs need seconds to report their limits, so the result is not held back for them.
+    if (outcome !== 'in_progress' && outcome !== 'rate_limited') {
+      this.usageReport = this.reportRunUsage(record.id, [...this.runTurns]);
+    }
+  }
+
+  /** Asks a provider for its current limits, which also updates the usage bars. */
+  private async readQuota(provider: ProviderId): Promise<QuotaInfo | null> {
+    try {
+      const quota = await this.registry.getAdapter(provider).getUsage();
+      if (quota) {
+        this.quota.recordQuota(provider, quota);
+        this.scheduleEmit();
+      }
+      return quota;
+    } catch {
+      return null;
+    }
+  }
+
+  private async reportRunUsage(runId: string, turns: Array<Promise<TurnQuota>>): Promise<void> {
+    const usage = computeRunUsage(await Promise.all(turns));
+    const record = this.session.runs.find((r) => r.id === runId);
+    if (usage.length === 0 || !record) return;
+    this.session = upsertRunRecord(this.session, { ...record, usage });
+    await saveWorkspaceSession(this.cwd, this.session).catch(() => undefined);
+    // Do not interrupt a task that was started in the meantime.
+    if (this.activeRunId !== runId || this.isRunning) return;
+    this.appendFeed({
+      kind: 'system',
+      title: 'Usage for This Run',
+      subtitle: 'approximate, includes other sessions on the same accounts',
+      text: formatRunUsage(usage),
+      tools: [],
+    });
+  }
+
+  /** Resolves once the usage of the last finished run is reported, or known to be unavailable. */
+  whenUsageReported(): Promise<void> {
+    return this.usageReport;
   }
 
   private async executeProviderTurn(params: {
@@ -459,6 +504,11 @@ export class OrchestrationEngine {
       }
     };
 
+    // Compaction is not part of a task. The first reading runs next to the turn so it adds no delay.
+    const runTurns = params.skipCompactedContext ? null : this.runTurns;
+    const before =
+      runTurns && hasReportedQuota(params.slot) ? this.readQuota(params.slot.provider) : null;
+
     const result = await adapter.run(
       {
         role: params.role,
@@ -481,6 +531,13 @@ export class OrchestrationEngine {
     }
 
     this.quota.recordRun(result);
+    const after = this.readQuota(params.slot.provider);
+    if (runTurns && before) {
+      const { provider } = params.slot;
+      runTurns.push(
+        Promise.all([before, after]).then(([b, a]) => ({ provider, before: b, after: a })),
+      );
+    }
     if (result.sessionId && !params.skipCompactedContext) {
       this.session = attachProviderSessionId(this.session, sessionKey, result.sessionId);
     }
@@ -643,6 +700,7 @@ export class OrchestrationEngine {
     this.reviewFindings = null;
     this.fixRound = 0;
     this.fixRequestedByUser = false;
+    this.runTurns = [];
     this.activeRunId = `run-${crypto.randomBytes(4).toString('hex')}`;
 
     this.appendFeed({

@@ -7,7 +7,7 @@ import {
   type CompletionTarget,
   type Suggestion,
 } from '../completion.js';
-import { layoutInput } from '../text.js';
+import { layoutInput, moveCursorByRow } from '../text.js';
 import { useTheme } from '../theme.js';
 import { Spinner } from './Spinner.js';
 
@@ -72,6 +72,8 @@ export const PromptInput = React.memo(function PromptInput({
 
   const { value, cursor } = draft;
   const isTyping = !hidden && !isRunning;
+  // Without the border, padding, prompt sign and the cursor after the last character.
+  const inputWidth = columns - 7;
 
   // Blink the cursor while idle; show it right away after every edit or move.
   useEffect(() => {
@@ -134,15 +136,9 @@ export const PromptInput = React.memo(function PromptInput({
     setDraft(next);
   };
   const moveVertically = (delta: 1 | -1): void => {
-    const lineStart = value.lastIndexOf('\n', cursor - 1) + 1;
-    const lineEnd = value.indexOf('\n', cursor);
-    const column = cursor - lineStart;
-    if (delta === -1 && lineStart > 0) {
-      const previousStart = value.lastIndexOf('\n', lineStart - 2) + 1;
-      moveTo(Math.min(previousStart + column, lineStart - 1));
-    } else if (delta === 1 && lineEnd !== -1) {
-      const nextEnd = value.indexOf('\n', lineEnd + 1);
-      moveTo(Math.min(lineEnd + 1 + column, nextEnd === -1 ? value.length : nextEnd));
+    const next = moveCursorByRow(value, cursor, inputWidth, delta);
+    if (next !== null) {
+      moveTo(next);
     } else if (delta === -1 && historyIdx < history.length - 1) {
       showHistory(historyIdx + 1);
     } else if (delta === 1 && historyIdx >= 0) {
@@ -222,7 +218,7 @@ export const PromptInput = React.memo(function PromptInput({
 
   if (hidden) return null;
 
-  const { rows, cursorRow } = layoutInput(value, cursor, columns - 7);
+  const { rows, cursorRow } = layoutInput(value, cursor, inputWidth);
   const firstRow = Math.max(0, Math.min(cursorRow - maxInputRows + 1, rows.length - maxInputRows));
   const firstSuggestion = Math.max(
     0,

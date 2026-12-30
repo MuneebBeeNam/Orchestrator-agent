@@ -19,6 +19,50 @@ const QUESTION_LEAD_RE =
 const MUTATION_ACTION_RE =
   /\b(implement|build|create|add|write|edit|modify|update|change|fix|refactor|rewrite|migrate|integrate|delete|remove|rename|move|install|uninstall|upgrade|bump|push|commit|stage|merge|rebase|checkout|pull|deploy|publish|ship|run|execute|format|lint|scaffold|generate|setup|set up|configure)\b/i;
 
+const SENTENCE_LEAD_RE =
+  /^(?:(?:ok|okay|so|hey|hi|hello|and|but|also|now|please|thanks|well)\b[\s,!]*)+(?=\S)/i;
+
+/** Openings that ask for information even when the sentence contains a word like "run" or "build". */
+const INFO_QUESTION_RE =
+  /^(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:(?:what|why|how|where|when|who|which)(?:['’]?s\b|\s+(?:is|are|was|were|am|do|does|did|can|could|should|would|will|has|have|had)\b)|how\s+(?:to|much|many|long|often|far|big)\b|(?:is|are|was|were|has|does|did)\s+(?:the|it|this|that|these|those|they|my|our|your|everything|all|any)\b|(?:do|did|have|are|am|were)\s+(?:you|we|i|they)\b(?!\s+able\b)|(?:should|can|could)\s+i\b|should\s+we\b|(?:tell|show)\s+me\s+(?:how|what|where|why|which|when|who|if|whether|about)\b|(?:explain|describe|summarize|walk\s+me\s+through)\b)/i;
+
+const HOW_TO_RE = /\bhow\s+(?:to|(?:do|can|could|should|would)\s+(?:i|we|you))\b/i;
+
+const ACTION_VERBS = MUTATION_ACTION_RE.source.slice('\\b('.length, -')\\b'.length);
+
+/** A second clause that asks for work, as in "explain the bug and fix it". */
+const REQUEST_CLAUSE_RE = new RegExp(
+  `(?:[,;:]|\\b(?:and|then|so|but|please|also))\\s*(?:(?:and|then|please|also|just|now)\\s+)*(?:${ACTION_VERBS})\\b`,
+  'i',
+);
+/** In "how do I build and run it", "and" only continues the question. */
+const HOW_TO_REQUEST_CLAUSE_RE = new RegExp(
+  `\\b(?:then|please|also)\\s+(?:(?:please|also|just)\\s+)*(?:${ACTION_VERBS})\\b`,
+  'i',
+);
+
+function splitSentences(task: string): string[] {
+  return task
+    .split(/(?<=[?!])(?![?!.])\s*|(?<=\.)\s+|\n+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => /[\p{L}\p{N}]/u.test(sentence));
+}
+
+function isInfoQuestion(sentence: string): boolean {
+  if (GREETING_RE.test(sentence)) return true;
+  const text = sentence.replace(SENTENCE_LEAD_RE, '');
+  if (INFO_QUESTION_RE.test(text)) {
+    return !(HOW_TO_RE.test(text) ? HOW_TO_REQUEST_CLAUSE_RE : REQUEST_CLAUSE_RE).test(text);
+  }
+  return (QUESTION_LEAD_RE.test(text) || text.endsWith('?')) && !MUTATION_ACTION_RE.test(text);
+}
+
+/** True only if every sentence asks for information, so a request is never answered with words. */
+function asksOnlyForInfo(task: string): boolean {
+  const sentences = splitSentences(task);
+  return sentences.length > 0 && sentences.every(isInfoQuestion);
+}
+
 const GIT_OPS_RE =
   /\b(git\s+(status|diff|log|add|commit|push|pull|fetch|branch|checkout|switch|stash|tag|remote|merge|reset|cherry-pick)|push\s+(this|it|changes|code|everything|all|to\s+github|to\s+origin|to\s+master|to\s+main|upstream)|commit\s+(and\s+push|all|changes|this|everything)|stage\s+and\s+commit|open\s+a?\s*pr|create\s+a?\s*(branch|pr|pull request))\b/i;
 
@@ -86,11 +130,11 @@ export function analyzeTask(rawTask: string): TaskRoutingDecision {
     };
   }
 
-  // Check read-only questions / explanations (provided no mutation/execution verb is requested).
+  // Check read-only questions / explanations (provided no change is requested).
   const looksLikeQuestion = QUESTION_LEAD_RE.test(task) || task.endsWith('?');
   const hasMutationIntent = MUTATION_ACTION_RE.test(task);
 
-  if (looksLikeQuestion && !hasMutationIntent) {
+  if ((looksLikeQuestion && !hasMutationIntent) || asksOnlyForInfo(task)) {
     const complexity: TaskComplexity = DEEP_QUESTION_RE.test(task)
       ? 'medium'
       : length < 70

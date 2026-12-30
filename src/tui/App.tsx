@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Box, useApp } from 'ink';
 import { useKeys } from './hooks/useKeys.js';
 import type { OrchestrationEngine, OrchestrationSnapshot } from '../orchestrator/engine.js';
-import { pickFresherQuota } from '../orchestrator/quota.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { saveConfig } from '../storage/config.js';
 import { listPlanFiles, listSessionProviders, listWorkspaceSessions } from '../storage/sessions.js';
@@ -12,7 +11,6 @@ import type {
   ExecutionMode,
   ImplementerPermissionPolicy,
   ModelDescriptor,
-  ProviderId,
   ProviderStatus,
   SlotConfig,
   ThemeName,
@@ -81,38 +79,10 @@ export function App({
   const [menu, setMenu] = useState<MenuSpec | null>(null);
   const [diff, setDiff] = useState('');
   const [refreshing, setRefreshing] = useState(false);
-  const lastTurnsRef = useRef<Record<ProviderId, number>>({
-    claude: snapshot.telemetry.claude.turns,
-    codex: snapshot.telemetry.codex.turns,
-    antigravity: snapshot.telemetry.antigravity.turns,
-  });
   const isRunningRef = useRef(snapshot.isRunning);
   isRunningRef.current = snapshot.isRunning;
 
   useEffect(() => engine.subscribe(setSnapshot), [engine]);
-
-  // Ask for the new usage after every turn. The CLIs need seconds to answer and the snapshot changes
-  // meanwhile, so an answer must never be dropped because this effect ran again.
-  useEffect(() => {
-    for (const id of ['claude', 'codex', 'antigravity'] as ProviderId[]) {
-      const { turns, quota: liveQuota } = snapshot.telemetry[id];
-      if (turns <= lastTurnsRef.current[id]) continue;
-      lastTurnsRef.current[id] = turns;
-      if (liveQuota && Date.now() - Date.parse(liveQuota.fetchedAt) < 10_000) continue;
-      void registry
-        .getAdapter(id)
-        .getUsage()
-        .then((quota) => {
-          if (!quota) return;
-          setStatuses((prev) =>
-            prev.map((st) =>
-              st.id === id ? { ...st, quota: pickFresherQuota(st.quota, quota) } : st,
-            ),
-          );
-        })
-        .catch(() => undefined);
-    }
-  }, [registry, snapshot.telemetry]);
 
   useEffect(() => {
     let active = true;

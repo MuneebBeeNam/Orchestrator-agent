@@ -150,6 +150,15 @@ export interface PlanArtifact {
   content: string;
 }
 
+/** Share of a provider's limit used by one run, in percent. */
+export interface RunUsage {
+  provider: ProviderId;
+  window: '5h' | 'week' | 'month';
+  percent: number;
+  /** Set when part of the run could not be measured, for example because the limit was reset. */
+  atLeast?: boolean;
+}
+
 export interface OrchestrationRunRecord {
   id: string;
   startedAt: string;
@@ -164,6 +173,7 @@ export interface OrchestrationRunRecord {
   outcome:
     'completed' | 'needs_attention' | 'failed' | 'cancelled' | 'rate_limited' | 'in_progress';
   summary?: string;
+  usage?: RunUsage[];
 }
 
 export interface WorkspaceSession {
