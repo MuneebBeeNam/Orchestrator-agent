@@ -25,6 +25,40 @@ describe('orchestrator/router', () => {
     });
   });
 
+  it.each([
+    'is the task done? tell me how to open and see it in unity',
+    'how do i run the game?',
+    'is it finished? where is the build',
+    'ok so how do I build and run this on my phone?',
+    'is the build passing?',
+    'did you commit all changes?',
+    'how do i push to github?',
+    'explain the commit history',
+    'should we migrate to postgres?',
+    'whats left to implement?',
+  ])('answers "%s" even though it contains an action word or several sentences', (task) => {
+    expect(analyzeTask(task).route).toBe('answer');
+  });
+
+  it.each([
+    'explain the login bug and fix it',
+    'is the header too big? make it smaller',
+    'why is the build failing? fix it',
+    'how does auth work? then add a logout button',
+    'tell me how to run it, then fix the login page',
+    'can you add a dark mode?',
+    'are you able to add a dark mode?',
+    "why don't you add a dark mode?",
+    'what about adding tests? create them for the router',
+    'what i want is to build a kite simulator',
+    'when i click save, update the list',
+    'have the button change its color',
+    'do the refactor',
+    'so i want to build a kite simulator, we can play the build in the unity engine right?',
+  ])('still plans "%s", which asks for work', (task) => {
+    expect(analyzeTask(task).route).toBe('orchestrate');
+  });
+
   it('routes simple git/GitHub ops, CLI runs, and trivial edits to direct single-turn execution', () => {
     expect(analyzeTask('push to github')).toMatchObject({
       route: 'direct',

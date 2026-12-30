@@ -131,3 +131,34 @@ export function layoutInput(value: string, cursor: number, width: number): Input
   });
   return { rows, cursorRow };
 }
+
+/**
+ * The cursor position one visual row up or down, in about the same column. Returns null when there
+ * is no such row.
+ */
+export function moveCursorByRow(
+  value: string,
+  cursor: number,
+  width: number,
+  delta: 1 | -1,
+): number | null {
+  const { rows, cursorRow } = layoutInput(value, cursor, width);
+  const current = rows[cursorRow]!;
+  const target = rows[cursorRow + delta];
+  if (!target) return null;
+
+  const column = textWidth(value.slice(current.start, cursor));
+  const chars = [...target.text];
+  // The end of a wrapped row is the start of the next one, so stop at its last character.
+  const isWrapped = rows[cursorRow + delta + 1]?.start === target.start + target.text.length;
+  if (isWrapped) chars.pop();
+
+  let offset = 0;
+  let used = 0;
+  for (const char of chars) {
+    used += textWidth(char);
+    if (used > column) break;
+    offset += char.length;
+  }
+  return target.start + offset;
+}

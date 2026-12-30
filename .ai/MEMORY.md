@@ -59,6 +59,16 @@
 - **Decision**: Markdown, plans and diffs are converted to styled rows that already fit the width (`src/tui/text.ts`, `markdown.ts`, `diff.ts`). `App.tsx` splits the terminal height into a budget that every panel must respect; `tests/tui/app.test.ts` checks it at several sizes.
 - **Why**: ADR-006 needs exact heights. Letting Ink wrap long lines made them unknowable. Provider output is also sanitized there, so escape sequences cannot reach the terminal.
 
+### ADR-011: Run Usage Is Measured per Turn
+
+- **Decision**: The engine reads a provider's limits at the start and end of every task turn (`readQuota`), adds up the differences (`src/orchestrator/runUsage.ts`), and reports them after the run without delaying its result. These readings also refresh the usage bars; the TUI does not ask again after a turn. Headless runs must await `whenUsageReported()` before they exit.
+- **Why**: Comparing only the start and end of a run would count other sessions used while a plan waits for approval. Limits are per account, so other sessions during a turn are still included and the result is approximate.
+
+### ADR-012: Answer Only When Every Sentence Asks for Information
+
+- **Decision**: The router splits a prompt into sentences and picks `answer` only if each one is a question. Clear question openings ("how do I", "is the") outweigh words like "run" or "build", unless a second clause asks for work ("and fix it").
+- **Why**: A question sent to the Planner costs minutes and quota, but a request answered with words does nothing. Unclear prompts therefore stay planned.
+
 ---
 
 ## Verified External CLI Compatibility Notes
@@ -82,8 +92,8 @@
 - **Keyboard input in Ink 5**: `useInput` swaps handlers in a delayed effect, so quick keys reach a stale handler and are lost. Use `useKeys` (`src/tui/hooks/useKeys.ts`) instead of `useInput`.
 - **Ink and `CI`**: Ink draws no live frames when `CI` is set. `vitest.config.ts` sets `CI=false` for tests; check with `CI=true npm run check` before pushing.
 - **Codex live model catalog**: `codex debug models` outputs the user's live model catalog as JSON (filter `visibility === 'list'` sorted by `priority`, skipping any leading `WARNING:` lines).
-- **Antigravity `agy models` & `agy usage` output**: `agy models` emits TSV columns; `agy usage --json` emits structured quota buckets under `command.data.groups[].buckets[]` (`window: '5h' | 'weekly'`, `remaining_fraction`, `reset_time`), while `agy usage` text uses `"Five Hour Limit Remaining"` phrasing. Always prefer `--json` and split TSV on `\t+` first before space heuristics, and avoid matching substring `mini` against `gemini` when classifying model tiers.
+- **Antigravity `agy models` & `agy usage` output**: `agy models` emits TSV columns; `agy usage --json` emits structured quota buckets under `command.data.groups[].buckets[]` (`window: '5h' | 'weekly'`, `remaining_fraction`, `reset_time`), while `agy usage` text uses `"Five Hour Limit Remaining"` phrasing. Always prefer `--json` and split TSV on `\t+` first before space heuristics, and avoid matching substring `mini` against `gemini` when classifying model tiers. `getUsage()` reads only the Gemini group; Claude and GPT models have their own group with separate limits.
 - **Codex live 5-hour quota (`codex app-server --stdio`)**: `codex app-server --stdio` supports line-delimited JSON-RPC (`initialize` -> `initialized` notification -> `account/rateLimits/read`) returning `rateLimits.primary` (`windowDurationMins: 300`, `usedPercent`, `resetsAt` epoch seconds) and `secondary` (`10080` weekly). Always kill the app-server process tree immediately after reading response `id: 2`.
 - **Codex 30-day limit**: some plans report no 5-hour window and a long window that resets in about 30 days (issue #15). It fills the `weekly*` fields of `QuotaInfo` with `longWindow: 'month'`, which only changes the label.
-- **Usage answers are slow**: `getUsage()` takes seconds while every engine emit creates a new snapshot. TUI effects must not cancel a pending answer when the snapshot changes.
+- **Usage answers are slow**: `getUsage()` takes seconds while every engine emit creates a new snapshot. Never hold back a result for them or drop a pending answer because the state changed.
 - **Claude live 5-hour quota (`/usage` & `rate_limit_event`)**: Piping `/usage\n` into `claude -p --output-format json --no-session-persistence --permission-mode plan` executes Claude Code's local quota command (`num_turns: 0`, zero tokens) and returns `Current session: X% used · ... of 5h · resets ...`. Do not pass `--bare` or `--disable-slash-commands`. During streaming turns, `claude` also emits `"type": "rate_limit_event"` with `rate_limit_info.unifiedWindows.five_hour` (`utilization`, `resetsAt`).

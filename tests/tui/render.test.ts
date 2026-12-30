@@ -4,7 +4,14 @@ import { renderDiff } from '../../src/tui/diff.js';
 import { getNotification } from '../../src/tui/hooks/useNotifications.js';
 import { renderMarkdown } from '../../src/tui/markdown.js';
 import { getStages } from '../../src/tui/pipeline.js';
-import { layoutInput, lineWidth, sanitize, wrapLine, type Line } from '../../src/tui/text.js';
+import {
+  layoutInput,
+  moveCursorByRow,
+  lineWidth,
+  sanitize,
+  wrapLine,
+  type Line,
+} from '../../src/tui/text.js';
 import { THEMES } from '../../src/tui/theme.js';
 
 const theme = THEMES.dark;
@@ -33,6 +40,30 @@ describe('text', () => {
     });
     expect(layoutInput('abcdef', 4, 4)).toMatchObject({ rows: [{}, { start: 4 }], cursorRow: 1 });
     expect(layoutInput('', 0, 10)).toEqual({ rows: [{ text: '', start: 0 }], cursorRow: 0 });
+  });
+});
+
+describe('moveCursorByRow', () => {
+  it('moves through wrapped rows and line breaks, and stops at the edges', () => {
+    // Rows of width 5: "abcde", "fghij", "kl", "xyz"
+    const value = 'abcdefghijkl\nxyz';
+    const move = (cursor: number, delta: 1 | -1) => moveCursorByRow(value, cursor, 5, delta);
+    expect(move(2, 1)).toBe(7);
+    expect(move(7, -1)).toBe(2);
+    expect(move(9, 1)).toBe(12);
+    expect(move(12, 1)).toBe(15);
+    expect(move(2, -1)).toBeNull();
+    expect(move(14, 1)).toBeNull();
+  });
+
+  it('never skips a row at a wrap, and keeps the column with wide characters', () => {
+    // The end of "abc" plus one would already be the next row.
+    expect(moveCursorByRow('abcd\nwxyz', 9, 4, -1)).toBe(4);
+    expect(moveCursorByRow('abcdefgh', 8, 4, -1)).toBe(3);
+    expect(moveCursorByRow('日本\nabcd', 5, 8, -1)).toBe(1);
+    // Never lands inside an emoji, which takes two code units.
+    expect(moveCursorByRow('😀😀\nabcd', 6, 8, -1)).toBe(0);
+    expect(moveCursorByRow('😀😀\nabcd', 7, 8, -1)).toBe(2);
   });
 });
 

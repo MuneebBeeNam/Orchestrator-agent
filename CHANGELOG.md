@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-31
+
+### Added
+
+- After each run, `orch` shows about how much of each provider's limit it used, such as "Claude 6% · Antigravity 25% of the 5h limit". The numbers are also saved with the run. Antigravity's Claude and GPT models are left out, because their separate limit is not read yet.
+
+### Fixed
+
+- Questions such as "is the task done? tell me how to open it" or "how do I run the game?" get an answer instead of a full plan.
+- Up and Down move through wrapped text in the prompt before they open the history ([#19](https://github.com/MuneebBeeNam/Orchestrator-agent/issues/19)).
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed
